@@ -19,6 +19,7 @@ import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -81,6 +82,7 @@ internal class SniTrayImpl internal constructor(
     private val itemId: String,
     initial: TrayBuilder,
     initialHost: Boolean = false,
+    registrationRefused: Boolean = false,
 ) : Tray {
 
     private val log = LoggerFactory.getLogger("libtray.SniTray")
@@ -117,7 +119,10 @@ internal class SniTrayImpl internal constructor(
     private val subsampleOversized: Boolean = initial.subsampleOversizedIcons
 
     @Volatile private var iconPixmap: List<Pixmap> =
-        IconScaling.fit(initial.iconBytes, maxIconSize, log, subsampleOversized)?.let(::pngToPixmaps).orEmpty()
+        IconScaling.fit(initial.iconBytes, maxIconSize, log, subsampleOversized)?.let(::pngToPixmaps).orEmpty().ifEmpty {
+            log.warn("Could not decode the initial tray icon ({} bytes), the tray has none", initial.iconBytes.size)
+            emptyList()
+        }
     @Volatile private var tooltip: String = initial.tooltip ?: ""
     private val menuIds = AtomicInteger(0)
     @Volatile private var menuLayout: DBusMenuLayout =
@@ -143,6 +148,18 @@ internal class SniTrayImpl internal constructor(
 
     /** Index in [WATCHER_NAMES] of the watcher that call went to. I/O thread only. */
     private var hostQueryWatcher = 0
+
+    /** Serial of the [register] call still unanswered, or 0. I/O thread only. */
+    private var registrationSerial = 0
+
+    /** Index in [WATCHER_NAMES] of the watcher that call went to. I/O thread only. */
+    private var registrationWatcher = 0
+
+    /** How often the current watcher has refused the item. I/O thread only. */
+    private var registrationRefusals = 0
+
+    /** [System.nanoTime] at which to register again, or null. I/O thread only. */
+    private var registrationDueAt: Long? = null
 
     /** I/O thread only. */
     private val scroll = HostScroll()
@@ -214,6 +231,7 @@ internal class SniTrayImpl internal constructor(
 
     // Last, so the I/O thread never sees a field that is not yet initialised.
     init {
+        if (registrationRefused) retryRegistration("the first attempt")
         ioThread.start()
     }
 
@@ -263,15 +281,18 @@ internal class SniTrayImpl internal constructor(
             val previous = menuLayout
             val next = DBusMenuLayout(snapshot, menuIds, previous)
             menuLayout = next
-            // Same items in the same places: hosts keep the menu they built and
-            // take the new labels and flags, which also leaves an open submenu open.
-            if (next.sameStructureAs(previous)) {
-                val (updated, removed) = next.propertyChangesSince(previous)
-                if (updated.isEmpty()) return true
-                return signalling("setMenu") { emitItemsPropertiesUpdated(next, updated, removed) }
+            // Hosts keep the items that stayed and take their new labels and
+            // flags from the first signal, as a layout update alone does not
+            // make every host read them again. Menus whose items are the same
+            // get no layout update, which leaves an open submenu open.
+            val (updated, removed) = next.propertyChangesSince(previous)
+            val menus = next.menusChangedSince(previous)
+            if (updated.isEmpty() && menus.isEmpty()) return true
+            if (menus.isNotEmpty()) layoutRevision.incrementAndGet()
+            return signalling("setMenu") {
+                if (updated.isNotEmpty()) emitItemsPropertiesUpdated(updated, removed)
+                for (id in menus) emitLayoutUpdated(id)
             }
-            layoutRevision.incrementAndGet()
-            return signalling("setMenu") { emitLayoutUpdated() }
         }
     }
 
@@ -364,8 +385,8 @@ internal class SniTrayImpl internal constructor(
      * before it waits for input. Reply latency is then the bus round-trip,
      * not the poll interval.
      *
-     * No call here blocks for longer than [POLL_TIMEOUT_MS], apart from the
-     * watcher re-registration, which is bounded by its own timeout. A bus
+     * No call here blocks for longer than [POLL_TIMEOUT_MS]: calls to the
+     * watcher are answered through this loop like everything else. A bus
      * that stops reading leaves messages queued in libdbus instead of this
      * thread stuck in a write, so close() can always join it. Consumer
      * listeners never run here: [fire] hands events to [EventDispatcher].
@@ -378,6 +399,7 @@ internal class SniTrayImpl internal constructor(
         while (open.get()) {
             try {
                 drainOutgoing(send, unref)
+                registerIfDue()
                 val live = readWrite.invokeExact(connection, POLL_TIMEOUT_MS) as Int
                 if (live == 0) {
                     // FALSE == the connection disconnected (session bus gone).
@@ -447,10 +469,9 @@ internal class SniTrayImpl internal constructor(
 
     private fun dispatchOne(msg: MemorySegment) {
         val type   = bindings.handle("dbus_message_get_type").invokeExact(msg) as Int
-        // Replies carry no member. The only call this loop does not wait out
-        // itself is the host query.
+        // Replies carry no member. They answer this loop's own calls to the watcher.
         if (type == DBusBindings.DBUS_MESSAGE_TYPE_METHOD_RETURN || type == DBusBindings.DBUS_MESSAGE_TYPE_ERROR) {
-            handleHostReply(msg, type)
+            handleReply(msg, type)
             return
         }
         val member = readMessageString(bindings.handle("dbus_message_get_member"),    msg) ?: return
@@ -466,8 +487,7 @@ internal class SniTrayImpl internal constructor(
 
         // Bus signals first. NameOwnerChanged tells us the StatusNotifierWatcher
         // restarted (issue #10). Only the bus daemon's own counts: any client can
-        // address a signal to us past the match rule, and each one taken at face
-        // value would block this thread in a re-registration.
+        // address a signal to us past the match rule.
         if (type == DBusBindings.DBUS_MESSAGE_TYPE_SIGNAL) {
             if (iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" && isFromBus(msg)) {
                 handleNameOwnerChanged(msg)
@@ -553,10 +573,83 @@ internal class SniTrayImpl internal constructor(
             val newOwner = readBasicString(call, iter) ?: ""
             if (newOwner.isNotEmpty()) {
                 log.info("StatusNotifierWatcher gained a new owner ({}); re-registering {}", name, itemId)
-                Arena.ofConfined().use { reg -> registerWithWatcher(bindings, connection, itemId, reg) }
+                registrationRefusals = 0
+                register()
                 scroll.reset()
             }
             queryHost()
+        }
+    }
+
+    /**
+     * Announce the item to the watcher, the first of [WATCHER_NAMES] somebody
+     * owns. Like [queryHost] this does not wait, and the outcome arrives in
+     * [handleRegistrationReply]. I/O thread only.
+     */
+    private fun register(watcher: Int = 0) {
+        registrationDueAt = null
+        registrationWatcher = watcher
+        registrationSerial = Arena.ofConfined().use { call ->
+            sendCall(newRegistration(bindings, WATCHER_NAMES[watcher], itemId, call), call)
+        }
+    }
+
+    private fun registerIfDue() {
+        val due = registrationDueAt ?: return
+        if (System.nanoTime() - due >= 0) register()
+    }
+
+    /**
+     * A watcher that is still starting can own its name before it answers on
+     * it. It gets a few more tries, further and further apart. One nobody owns
+     * needs none, since its arrival is a NameOwnerChanged.
+     */
+    private fun retryRegistration(error: String) {
+        if (registrationRefusals >= MAX_REGISTRATION_RETRIES) {
+            log.warn("StatusNotifierWatcher keeps refusing {} ({}), the icon may not appear", itemId, error)
+            return
+        }
+        val delayMs = REGISTRATION_RETRY_MS shl registrationRefusals
+        registrationRefusals++
+        registrationDueAt = System.nanoTime() + delayMs * 1_000_000
+        log.info("StatusNotifierWatcher refused {} ({}), trying again in {} ms", itemId, error, delayMs)
+    }
+
+    private fun handleRegistrationReply(error: String?) {
+        when {
+            error == null -> registrationRefusals = 0
+            error !in NO_OWNER_ERRORS -> retryRegistration(error)
+            registrationWatcher + 1 < WATCHER_NAMES.size -> register(registrationWatcher + 1)
+        }
+    }
+
+    /** Queue [msg], a method call this frees, and return the serial its reply will carry, or 0. I/O thread only. */
+    private fun sendCall(msg: MemorySegment?, call: Arena): Int {
+        if (msg == null) return 0
+        val serial = call.allocate(ValueLayout.JAVA_INT)
+        val sent = try {
+            bindings.handle("dbus_connection_send").invokeExact(connection, msg, serial) as Int
+        } finally {
+            bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
+        }
+        return if (sent == 0) 0 else serial.get(ValueLayout.JAVA_INT, 0)
+    }
+
+    private fun handleReply(msg: MemorySegment, type: Int) {
+        val serial = bindings.handle("dbus_message_get_reply_serial").invokeExact(msg) as Int
+        if (serial == 0) return
+        val error = if (type == DBusBindings.DBUS_MESSAGE_TYPE_ERROR) {
+            readMessageString(bindings.handle("dbus_message_get_error_name"), msg) ?: ""
+        } else null
+        when (serial) {
+            registrationSerial -> {
+                registrationSerial = 0
+                handleRegistrationReply(error)
+            }
+            hostQuerySerial -> {
+                hostQuerySerial = 0
+                handleHostReply(msg, error)
+            }
         }
     }
 
@@ -567,33 +660,17 @@ internal class SniTrayImpl internal constructor(
      * unanswered one. I/O thread only.
      */
     private fun queryHost(watcher: Int = 0) {
-        Arena.ofConfined().use { call ->
-            val msg = newHostQuery(bindings, WATCHER_NAMES[watcher], call) ?: return
-            val serial = call.allocate(ValueLayout.JAVA_INT)
-            val sent = try {
-                bindings.handle("dbus_connection_send").invokeExact(connection, msg, serial) as Int
-            } finally {
-                bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
-            }
-            if (sent == 0) return
-            hostQuerySerial = serial.get(ValueLayout.JAVA_INT, 0)
-            hostQueryWatcher = watcher
+        hostQueryWatcher = watcher
+        hostQuerySerial = Arena.ofConfined().use { call ->
+            sendCall(newHostQuery(bindings, WATCHER_NAMES[watcher], call), call)
         }
     }
 
-    private fun handleHostReply(msg: MemorySegment, type: Int) {
-        val serial = bindings.handle("dbus_message_get_reply_serial").invokeExact(msg) as Int
-        if (serial == 0 || serial != hostQuerySerial) return
-        hostQuerySerial = 0
-        if (type == DBusBindings.DBUS_MESSAGE_TYPE_METHOD_RETURN) {
-            setHost(Arena.ofConfined().use { call -> readHostReply(bindings, msg, call) })
-            return
-        }
-        val error = readMessageString(bindings.handle("dbus_message_get_error_name"), msg) ?: ""
-        if (error in NO_OWNER_ERRORS && hostQueryWatcher + 1 < WATCHER_NAMES.size) {
-            queryHost(hostQueryWatcher + 1)
-        } else {
-            setHost(error !in NO_WATCHER_ERRORS)
+    private fun handleHostReply(msg: MemorySegment, error: String?) {
+        when {
+            error == null -> setHost(Arena.ofConfined().use { call -> readHostReply(bindings, msg, call) })
+            error in NO_OWNER_ERRORS && hostQueryWatcher + 1 < WATCHER_NAMES.size -> queryHost(hostQueryWatcher + 1)
+            else -> setHost(error !in NO_WATCHER_ERRORS)
         }
     }
 
@@ -659,19 +736,17 @@ internal class SniTrayImpl internal constructor(
             (bindings.handle("dbus_message_iter_next").invokeExact(iter) as Int)
             val propName  = readBasicString(call, iter) ?: return replyInvalidArgs(msg, "Get takes (ss)")
 
-            if (ifaceName != "org.kde.StatusNotifierItem") {
-                replyError(msg, "org.freedesktop.DBus.Error.UnknownInterface",
-                    "No properties for interface $ifaceName")
-                return
-            }
-            if (propName !in PROPERTY_NAMES) {
+            val properties = PROPERTIES[ifaceName] ?: return replyError(
+                msg, "org.freedesktop.DBus.Error.UnknownInterface", "No properties for interface $ifaceName",
+            )
+            if (propName !in properties) {
                 replyError(msg, "org.freedesktop.DBus.Error.UnknownProperty", "No property $propName")
                 return
             }
             val reply = (bindings.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment)
             val replyIter = call.allocate(bindings.messageIterLayout)
             (bindings.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit)
-            appendVariantForProperty(call, replyIter, propName)
+            appendVariantForProperty(call, replyIter, ifaceName, propName)
             sendAndUnref(reply)
         }
     }
@@ -681,11 +756,9 @@ internal class SniTrayImpl internal constructor(
             val iter = call.allocate(bindings.messageIterLayout)
             (bindings.handle("dbus_message_iter_init").invokeExact(msg, iter) as Int)
             val ifaceName = readBasicString(call, iter) ?: return replyInvalidArgs(msg, "GetAll takes (s)")
-            if (ifaceName != "org.kde.StatusNotifierItem") {
-                replyError(msg, "org.freedesktop.DBus.Error.UnknownInterface",
-                    "No properties for interface $ifaceName")
-                return
-            }
+            val properties = PROPERTIES[ifaceName] ?: return replyError(
+                msg, "org.freedesktop.DBus.Error.UnknownInterface", "No properties for interface $ifaceName",
+            )
 
             val reply = (bindings.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment)
             val replyIter = call.allocate(bindings.messageIterLayout)
@@ -695,23 +768,37 @@ internal class SniTrayImpl internal constructor(
             val sigPtr = call.allocateUtf8("{sv}")
             val arrIter = call.allocate(bindings.messageIterLayout)
             openContainer(replyIter, DBusBindings.DBUS_TYPE_ARRAY, sigPtr, arrIter)
-            for (prop in PROPERTY_NAMES) {
-                appendDictEntry(call, arrIter, prop)
+            for (prop in properties.keys) {
+                appendDictEntry(call, arrIter, ifaceName, prop)
             }
             closeContainer(replyIter, arrIter)
             sendAndUnref(reply)
         }
     }
 
-    private fun appendDictEntry(call: Arena, parent: MemorySegment, propName: String) {
+    private fun appendDictEntry(call: Arena, parent: MemorySegment, iface: String, propName: String) {
         val entry = call.allocate(bindings.messageIterLayout)
         openContainer(parent, DBusBindings.DBUS_TYPE_DICT_ENTRY, MemorySegment.NULL, entry)
         appendBasicString(call, entry, DBusBindings.DBUS_TYPE_STRING, propName)
-        appendVariantForProperty(call, entry, propName)
+        appendVariantForProperty(call, entry, iface, propName)
         closeContainer(parent, entry)
     }
 
-    private fun appendVariantForProperty(call: Arena, parent: MemorySegment, propName: String) {
+    private fun appendVariantForProperty(call: Arena, parent: MemorySegment, iface: String, propName: String) =
+        if (iface == MENU_IFACE) appendMenuServerProperty(call, parent, propName) else appendItemProperty(call, parent, propName)
+
+    /** The properties of the dbusmenu object itself, the same for every menu. */
+    private fun appendMenuServerProperty(call: Arena, parent: MemorySegment, propName: String) {
+        when (propName) {
+            "Version"       -> appendVariantInt(call, parent, DBUSMENU_VERSION, DBusBindings.DBUS_TYPE_UINT32)
+            "TextDirection" -> appendVariantString(call, parent, "ltr")
+            "Status"        -> appendVariantString(call, parent, "normal")
+            "IconThemePath" -> appendVariantEmptyStringArray(call, parent)
+            else -> error("no value for property $propName")
+        }
+    }
+
+    private fun appendItemProperty(call: Arena, parent: MemorySegment, propName: String) {
         when (propName) {
             "Category"      -> appendVariantString(call, parent, "ApplicationStatus")
             "Id"            -> appendVariantString(call, parent, appId)
@@ -745,8 +832,8 @@ internal class SniTrayImpl internal constructor(
             // (KDE plasmashell drops the icon on the toggle).
             "Menu"          -> appendVariantObjectPath(call, parent, "/MenuBar")
             "ItemIsMenu"    -> appendVariantBoolean(call, parent, false)
-            // Get checks the name against PROPERTY_NAMES and GetAll walks that
-            // list, so only a property added there without a branch here lands on this.
+            // Get checks the name against PROPERTIES and GetAll walks them, so
+            // only a property added there without a branch here lands on this.
             else -> error("no value for property $propName")
         }
     }
@@ -769,14 +856,24 @@ internal class SniTrayImpl internal constructor(
         closeContainer(parent, variant)
     }
 
-    private fun appendVariantInt(call: Arena, parent: MemorySegment, value: Int) {
-        val sig = call.allocateUtf8("i")
+    private fun appendVariantEmptyStringArray(call: Arena, parent: MemorySegment) {
+        val variant = call.allocate(bindings.messageIterLayout)
+        openContainer(parent, DBusBindings.DBUS_TYPE_VARIANT, call.allocateUtf8("as"), variant)
+        val array = call.allocate(bindings.messageIterLayout)
+        openContainer(variant, DBusBindings.DBUS_TYPE_ARRAY, call.allocateUtf8("s"), array)
+        closeContainer(variant, array)
+        closeContainer(parent, variant)
+    }
+
+    /** [value] as a variant of [type], one of the 32-bit integer types. */
+    private fun appendVariantInt(call: Arena, parent: MemorySegment, value: Int, type: Byte = DBusBindings.DBUS_TYPE_INT32) {
+        val sig = call.allocateUtf8(type.toInt().toChar().toString())
         val variant = call.allocate(bindings.messageIterLayout)
         openContainer(parent, DBusBindings.DBUS_TYPE_VARIANT, sig, variant)
         val intBuf = call.allocate(ValueLayout.JAVA_INT)
         intBuf.set(ValueLayout.JAVA_INT, 0, value)
         bindings.handle("dbus_message_iter_append_basic")
-            .invokeExact(variant, DBusBindings.DBUS_TYPE_INT32.toInt(), intBuf) as Int
+            .invokeExact(variant, type.toInt(), intBuf) as Int
         closeContainer(parent, variant)
     }
 
@@ -991,7 +1088,7 @@ internal class SniTrayImpl internal constructor(
 
     /**
      * GetGroupProperties(ids, propertyNames) → a(ia{sv})
-     *   array of (id, properties_dict).
+     *   array of (id, properties_dict), of every item when ids is empty.
      */
     private fun handleMenuGetGroupProperties(msg: MemorySegment): Unit = synchronized(menuLock) {
         Arena.ofConfined().use { call ->
@@ -1010,7 +1107,7 @@ internal class SniTrayImpl internal constructor(
             val layout = menuLayout  // one layout for the whole reply, as in GetLayout
             // An id this menu does not have is left out rather than answered
             // with no properties, which a host would read as a blank item.
-            for (id in ids.filter { layout.nodeOf(it) != null }) {
+            for (id in if (ids.isEmpty()) layout.nodesById.keys.sorted() else ids.filter { layout.nodeOf(it) != null }) {
                 val struct = call.allocate(bindings.messageIterLayout)
                 openContainer(arr, DBusBindings.DBUS_TYPE_STRUCT, MemorySegment.NULL, struct)
                 val intBuf = call.allocate(ValueLayout.JAVA_INT)
@@ -1042,7 +1139,7 @@ internal class SniTrayImpl internal constructor(
 
             val layout = menuLayout
             if (layout.nodeOf(id) == null) return replyInvalidArgs(msg, "No menu item $id")
-            val value = layout.propertiesOf(id)[propName]
+            val value = layout.propertiesOf(id)[propName] ?: DBusMenuLayout.SPEC_DEFAULTS[propName]
             val reply = bindings.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment
             val replyIter = call.allocate(bindings.messageIterLayout)
             bindings.handle("dbus_message_iter_init_append").invokeExact(reply, replyIter) as Unit
@@ -1208,7 +1305,6 @@ internal class SniTrayImpl internal constructor(
      * spec default. Hosts apply it to the menu they built, keyed by id.
      */
     private fun emitItemsPropertiesUpdated(
-        layout: DBusMenuLayout,
         updated: Map<Int, Map<String, DBusMenuLayout.PropertyValue>>,
         removed: Map<Int, List<String>>,
     ) {
@@ -1257,8 +1353,8 @@ internal class SniTrayImpl internal constructor(
         }
     }
 
-    /** Tell hosts the menu layout changed. They re-call GetLayout. */
-    private fun emitLayoutUpdated() {
+    /** Tell hosts the items of menu [parentId] changed. They re-call GetLayout. */
+    private fun emitLayoutUpdated(parentId: Int) {
         Arena.ofConfined().use { call ->
             val path = call.allocateUtf8("/MenuBar")
             val iface = call.allocateUtf8("com.canonical.dbusmenu")
@@ -1272,7 +1368,7 @@ internal class SniTrayImpl internal constructor(
             intBuf.set(ValueLayout.JAVA_INT, 0, layoutRevision.get())
             bindings.handle("dbus_message_iter_append_basic")
                 .invokeExact(iter, DBusBindings.DBUS_TYPE_UINT32.toInt(), intBuf) as Int
-            intBuf.set(ValueLayout.JAVA_INT, 0, 0)  // root id 0 — entire layout updated
+            intBuf.set(ValueLayout.JAVA_INT, 0, parentId)
             bindings.handle("dbus_message_iter_append_basic")
                 .invokeExact(iter, DBusBindings.DBUS_TYPE_INT32.toInt(), intBuf) as Int
             sendAndUnref(sig)
@@ -1422,8 +1518,8 @@ internal class SniTrayImpl internal constructor(
             // inside the append or builds a reply the bus daemon disconnects
             // the item for, at the host's first IconPixmap query, which comes
             // on its own schedule. Only reachable with scaling off.
-            if (w.toLong() * h * 4 + PIXMAP_ENTRY_OVERHEAD > DBUS_MAXIMUM_ARRAY_LENGTH) {
-                log.warn("Icon {}x{} is too large to send over D-Bus, keep it below 4096x4096 or leave maxIconSize on", w, h)
+            if (w.toLong() * h * 4 > MAX_PIXMAP_BYTES) {
+                log.warn("Icon {}x{} is too large to send over D-Bus, keep it a little below 4096x4096 or leave maxIconSize on", w, h)
                 return emptyList()
             }
             val argb = IntArray(w * h)
@@ -1482,11 +1578,12 @@ internal class SniTrayImpl internal constructor(
         private const val DBUS_MAXIMUM_ARRAY_LENGTH: Long = 64L * 1024 * 1024
 
         /**
-         * What one `(iiay)` entry adds to the outer `IconPixmap` array besides
-         * its pixels: width, height and the byte array's length, four bytes
-         * each. The outer array is the one that reaches the limit first.
+         * The most pixel data an icon may have. A `GetAll` reply carries it
+         * inside the array of all properties, so the tooltip and the rest
+         * count against the same limit. They get 64 KiB, and
+         * IconScaling aims below the same size when it subsamples.
          */
-        private const val PIXMAP_ENTRY_OVERHEAD: Long = 12
+        private const val MAX_PIXMAP_BYTES: Long = DBUS_MAXIMUM_ARRAY_LENGTH - 64 * 1024
 
         /**
          * Most submenus one menu may nest. A GetLayout reply nests a variant,
@@ -1519,13 +1616,23 @@ internal class SniTrayImpl internal constructor(
         private const val JOIN_TIMEOUT_MS: Long = 2_000
 
         /**
-         * Reply timeout for a blocking call to the watcher. Registration runs on the
-         * I/O thread when a watcher reappears, so it has to finish inside
-         * [JOIN_TIMEOUT_MS] or a close() racing a tray-host restart would
-         * abandon the thread mid-call. A watcher that has not answered in a
-         * second is not going to.
+         * Reply timeout for the calls [create] makes to the watcher on the
+         * caller's thread, where an application may be waiting to draw.
          */
         private const val WATCHER_REPLY_TIMEOUT_MS: Int = 1_000
+
+        /** Pause before the first repeated registration, doubled for each one after it. */
+        private const val REGISTRATION_RETRY_MS: Long = 500
+
+        /** With the doubling, the last try comes about 30 seconds after the first. */
+        private const val MAX_REGISTRATION_RETRIES = 6
+
+        /** How many other generated names to try when one is taken. */
+        private const val MAX_NAME_RETRIES = 5
+
+        private const val ITEM_IFACE = "org.kde.StatusNotifierItem"
+        private const val MENU_IFACE = "com.canonical.dbusmenu"
+        private const val DBUSMENU_VERSION = 3
 
         /**
          * Release a DBusError. `dbus_error_free` is safe whether or not the
@@ -1558,19 +1665,36 @@ internal class SniTrayImpl internal constructor(
         internal fun busNameFor(builder: TrayBuilder): String = builder.linuxBusName
             ?: "org.kde.StatusNotifierItem-${ProcessHandle.current().pid()}-${itemCounter.incrementAndGet()}"
 
-        // Properties exposed on the StatusNotifierItem object — used by
-        // GetAll to enumerate, and by Get to dispatch.
-        private val PROPERTY_NAMES = listOf(
-            "Category", "Id", "Title", "Status", "WindowId",
-            "IconName", "IconPixmap",
-            "OverlayIconName", "OverlayIconPixmap",
-            "AttentionIconName", "AttentionIconPixmap", "AttentionMovieName",
-            "ToolTip", "Menu", "ItemIsMenu",
+        /**
+         * A generated name for when [busNameFor]'s is taken. Sandboxed apps
+         * have PID namespaces of their own, so two of them can share both PID
+         * and counter.
+         */
+        private fun randomBusName(): String =
+            "org.kde.StatusNotifierItem-${ProcessHandle.current().pid()}-${ThreadLocalRandom.current().nextInt(1_000_000, Int.MAX_VALUE)}"
+
+        /** The properties of each interface with their D-Bus types: what Get and GetAll serve and Introspect declares. */
+        private val PROPERTIES: Map<String, Map<String, String>> = mapOf(
+            ITEM_IFACE to linkedMapOf(
+                "Category" to "s", "Id" to "s", "Title" to "s", "Status" to "s", "WindowId" to "i",
+                "IconName" to "s", "IconPixmap" to "a(iiay)",
+                "OverlayIconName" to "s", "OverlayIconPixmap" to "a(iiay)",
+                "AttentionIconName" to "s", "AttentionIconPixmap" to "a(iiay)", "AttentionMovieName" to "s",
+                "ToolTip" to "(sa(iiay)ss)", "Menu" to "o", "ItemIsMenu" to "b",
+            ),
+            MENU_IFACE to linkedMapOf(
+                "Version" to "u", "TextDirection" to "s", "Status" to "s", "IconThemePath" to "as",
+            ),
         )
 
-        // Minimal introspection — hosts that probe before subscribing
-        // need it; without it some implementations refuse to render the
-        // icon. Lists the methods + signals we actually implement on
+        private fun propertyXml(iface: String): String =
+            PROPERTIES.getValue(iface).entries.joinToString("") { (name, type) ->
+                "<property name=\"$name\" type=\"$type\" access=\"read\"/>"
+            }
+
+        // Hosts that build their proxy from introspection only see what is
+        // declared here: qtile drops an item whose properties are missing.
+        // Lists the methods, signals and properties we actually implement on
         // each path — /StatusNotifierItem and /MenuBar are dispatched
         // separately by [handleIntrospect].
         private val INTROSPECTION_XML_ITEM = """
@@ -1582,9 +1706,11 @@ internal class SniTrayImpl internal constructor(
                 <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
                 <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
                 <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+                <signal name="NewTitle"/>
                 <signal name="NewIcon"/>
                 <signal name="NewToolTip"/>
                 <signal name="NewStatus"><arg type="s"/></signal>
+                ${propertyXml(ITEM_IFACE)}
               </interface>
               <interface name="org.freedesktop.DBus.Properties">
                 <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
@@ -1646,6 +1772,11 @@ internal class SniTrayImpl internal constructor(
                 <signal name="ItemsPropertiesUpdated">
                   <arg type="a(ia{sv})"/><arg type="a(ias)"/>
                 </signal>
+                ${propertyXml(MENU_IFACE)}
+              </interface>
+              <interface name="org.freedesktop.DBus.Properties">
+                <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+                <method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method>
               </interface>
               <interface name="org.freedesktop.DBus.Introspectable">
                 <method name="Introspect"><arg type="s" direction="out"/></method>
@@ -1684,12 +1815,20 @@ internal class SniTrayImpl internal constructor(
                 bindings.handle("dbus_connection_set_exit_on_disconnect")
                     .invokeExact(conn, 0) as Unit
 
-                val itemId = busNameFor(builder)
-                val nameSeg = setup.allocateUtf8(itemId)
                 val flags = DBusBindings.DBUS_NAME_FLAG_REPLACE_EXISTING or DBusBindings.DBUS_NAME_FLAG_DO_NOT_QUEUE
-                val nameResult = bindings.handle("dbus_bus_request_name").invokeExact(
-                    conn, nameSeg, flags, error,
-                ) as Int
+                fun requestName(name: String): Int =
+                    bindings.handle("dbus_bus_request_name").invokeExact(conn, setup.allocateUtf8(name), flags, error) as Int
+
+                var itemId = busNameFor(builder)
+                var nameResult = requestName(itemId)
+                // A name the caller chose is theirs to resolve, see TrayBuilder.linuxBusName.
+                var retries = 0
+                while (nameResult == DBusBindings.DBUS_REQUEST_NAME_REPLY_EXISTS &&
+                    builder.linuxBusName == null && retries++ < MAX_NAME_RETRIES
+                ) {
+                    itemId = randomBusName()
+                    nameResult = requestName(itemId)
+                }
                 if (nameResult != DBusBindings.DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
                     log.warn("dbus_bus_request_name returned {} for {} -- SNI registration failed",
                         nameResult, itemId)
@@ -1717,14 +1856,18 @@ internal class SniTrayImpl internal constructor(
                 // fatal — the host might come up later and discover us
                 // via well-known name listing — but log so a "no icon
                 // shows up" investigation has a starting point.
-                if (!registerWithWatcher(bindings, conn, itemId, setup)) {
-                    log.info("StatusNotifierWatcher registration failed for {}; icon may not appear " +
-                        "until a tray host comes online", itemId)
+                val registrationError = registerBlocking(bindings, conn, itemId, setup)
+                if (registrationError != null) {
+                    log.info("StatusNotifierWatcher registration failed for {} ({}), the icon may not appear " +
+                        "until a tray host comes online", itemId, registrationError)
                 }
 
                 val hasHost = askForHost(bindings, conn, setup)
                 if (!hasHost) log.info("No tray host is registered yet")
-                SniTrayImpl(bindings, conn, itemId, builder, hasHost)
+                SniTrayImpl(
+                    bindings, conn, itemId, builder, hasHost,
+                    registrationRefused = registrationError != null && registrationError !in NO_OWNER_ERRORS,
+                )
             }
         }
 
@@ -1741,15 +1884,30 @@ internal class SniTrayImpl internal constructor(
         }
 
         /** `Properties.Get` of the watcher's IsStatusNotifierHostRegistered, or null when it could not be built. */
-        private fun newHostQuery(bindings: DBusBindings, watcher: String, arena: Arena): MemorySegment? {
+        private fun newHostQuery(bindings: DBusBindings, watcher: String, arena: Arena): MemorySegment? =
+            newWatcherCall(bindings, watcher, "org.freedesktop.DBus.Properties", "Get",
+                listOf(watcher, "IsStatusNotifierHostRegistered"), arena)
+
+        /** The watcher's RegisterStatusNotifierItem for [itemId]. [watcher] also names its interface. */
+        private fun newRegistration(bindings: DBusBindings, watcher: String, itemId: String, arena: Arena): MemorySegment? =
+            newWatcherCall(bindings, watcher, watcher, "RegisterStatusNotifierItem", listOf(itemId), arena)
+
+        private fun newWatcherCall(
+            bindings: DBusBindings,
+            watcher: String,
+            iface: String,
+            member: String,
+            arguments: List<String>,
+            arena: Arena,
+        ): MemorySegment? {
             val msg = bindings.handle("dbus_message_new_method_call").invokeExact(
                 arena.allocateUtf8(watcher), arena.allocateUtf8("/StatusNotifierWatcher"),
-                arena.allocateUtf8("org.freedesktop.DBus.Properties"), arena.allocateUtf8("Get"),
+                arena.allocateUtf8(iface), arena.allocateUtf8(member),
             ) as MemorySegment
             if (msg.address() == 0L) return null
             val iter = arena.allocate(bindings.messageIterLayout)
             bindings.handle("dbus_message_iter_init_append").invokeExact(msg, iter) as Unit
-            for (argument in listOf(watcher, "IsStatusNotifierHostRegistered")) {
+            for (argument in arguments) {
                 val ptr = arena.allocate(ValueLayout.ADDRESS)
                 ptr.set(ValueLayout.ADDRESS, 0, arena.allocateUtf8(argument))
                 bindings.handle("dbus_message_iter_append_basic")
@@ -1820,55 +1978,23 @@ internal class SniTrayImpl internal constructor(
         }
 
         /**
-         * Announce [itemId] to the StatusNotifierWatcher. Every tray host in
-         * use owns `org.kde.StatusNotifierWatcher`, so that comes first. The
-         * freedesktop name from the spec draft is tried only when nobody owns
-         * the KDE one, which the bus answers at once, so the I/O thread never
-         * waits out two reply timeouts.
+         * Announce [itemId] to the StatusNotifierWatcher while the tray is
+         * created. Every tray host in use owns `org.kde.StatusNotifierWatcher`,
+         * so that comes first. The freedesktop name from the spec draft is
+         * tried only when nobody owns the KDE one, which the bus answers at
+         * once. Null on success, otherwise the D-Bus error name, or an empty
+         * string when the call could not be made.
          */
-        private fun registerWithWatcher(
-            bindings: DBusBindings,
-            conn: MemorySegment,
-            itemId: String,
-            setup: Arena,
-        ): Boolean {
-            val kde = registerWith(bindings, conn, itemId, setup, WATCHER_NAME_KDE) ?: return true
-            if (kde !in NO_OWNER_ERRORS) return false
-            return registerWith(bindings, conn, itemId, setup, WATCHER_NAME_FDO) == null
-        }
-
-        /**
-         * Call RegisterStatusNotifierItem on the watcher that owns [watcher],
-         * which also names its interface. Null on success, otherwise the D-Bus
-         * error name, or an empty string when the call could not be made.
-         */
-        private fun registerWith(
-            bindings: DBusBindings,
-            conn: MemorySegment,
-            itemId: String,
-            setup: Arena,
-            watcher: String,
-        ): String? {
-            return runCatching {
-                val destination = setup.allocateUtf8(watcher)
-                val path        = setup.allocateUtf8("/StatusNotifierWatcher")
-                val iface       = setup.allocateUtf8(watcher)
-                val member      = setup.allocateUtf8("RegisterStatusNotifierItem")
-                val msg = bindings.handle("dbus_message_new_method_call").invokeExact(
-                    destination, path, iface, member,
-                ) as MemorySegment
-                if (msg.address() == 0L) return@runCatching ""
-
-                val iter = setup.allocate(bindings.messageIterLayout)
-                bindings.handle("dbus_message_iter_init_append").invokeExact(msg, iter) as Unit
-                val nameSeg = setup.allocateUtf8(itemId)
-                val ptrBuf = setup.allocate(ValueLayout.ADDRESS)
-                ptrBuf.set(ValueLayout.ADDRESS, 0, nameSeg)
-                bindings.handle("dbus_message_iter_append_basic")
-                    .invokeExact(iter, DBusBindings.DBUS_TYPE_STRING.toInt(), ptrBuf) as Int
-
-                callBlocking(bindings, conn, msg, setup) {}
-            }.getOrDefault("")
+        private fun registerBlocking(bindings: DBusBindings, conn: MemorySegment, itemId: String, setup: Arena): String? {
+            var error: String? = ""
+            for (watcher in WATCHER_NAMES) {
+                error = runCatching {
+                    val msg = newRegistration(bindings, watcher, itemId, setup) ?: return@runCatching ""
+                    callBlocking(bindings, conn, msg, setup) {}
+                }.getOrDefault("")
+                if (error == null || error !in NO_OWNER_ERRORS) return error
+            }
+            return error
         }
     }
 }

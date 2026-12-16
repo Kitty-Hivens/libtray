@@ -73,6 +73,7 @@ internal class DBusBindings internal constructor(
 
         /** Reply codes from dbus_bus_request_name. */
         const val DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER: Int = 1
+        const val DBUS_REQUEST_NAME_REPLY_EXISTS:        Int = 3
 
         /** Library names — JDK's libraryLookup tries these in order. */
         private val LIB_CANDIDATES = listOf("dbus-1", "dbus-1.so.3", "libdbus-1.so.3")

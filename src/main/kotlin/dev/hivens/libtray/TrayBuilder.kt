@@ -29,9 +29,9 @@ package dev.hivens.libtray
  *   detail. On Linux it is re-marshalled into the `IconPixmap` property
  *   on every query the host makes. Default 256, which is also the largest
  *   size the Win32 backend accepts. Set to null to send the original
- *   bytes untouched. Linux then refuses an icon of 4096x4096 pixels or
- *   more, since its pixels no longer fit the one D-Bus array that
- *   `IconPixmap` is sent as.
+ *   bytes untouched. Linux then refuses an icon from just below 4096x4096
+ *   pixels, since its pixels no longer fit the one D-Bus array they share
+ *   with the item's other properties.
  * @property linuxBusName Optional well-known D-Bus name for the Linux
  *   StatusNotifierItem. Defaults to the existing
  *   `org.kde.StatusNotifierItem-PID-N` name. Flatpak apps can set a name

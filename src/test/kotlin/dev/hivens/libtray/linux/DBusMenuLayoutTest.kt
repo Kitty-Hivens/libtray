@@ -79,9 +79,11 @@ class DBusMenuLayoutTest {
     fun `properties omit spec defaults and mark the non-default shapes`() {
         val layout = DBusMenuLayout(menu)
 
-        // enabled=true is the dbusmenu default, so it is not emitted.
+        // enabled=true is the dbusmenu default, and sent all the same: a host
+        // keeps the false it once got for an item until it is told otherwise.
         layout.propertiesOf(1) shouldContainExactly mapOf(
             "label" to DBusMenuLayout.PropertyValue.Str("Show"),
+            "enabled" to DBusMenuLayout.PropertyValue.Bool(true),
         )
         layout.propertiesOf(2) shouldContainExactly mapOf(
             "type" to DBusMenuLayout.PropertyValue.Str("separator"),
@@ -92,6 +94,7 @@ class DBusMenuLayoutTest {
         )
         layout.propertiesOf(4) shouldContainExactly mapOf(
             "label" to DBusMenuLayout.PropertyValue.Str("Servers"),
+            "enabled" to DBusMenuLayout.PropertyValue.Bool(true),
             "children-display" to DBusMenuLayout.PropertyValue.Str("submenu"),
         )
         // The root carries children-display but no label -- a host that
@@ -157,7 +160,8 @@ class DBusMenuLayoutTest {
         second.childrenOf(0) shouldContainExactly listOf(1, 2, 3, 4)
         second.childrenOf(4) shouldContainExactly listOf(5, 6)
         second.nodeOf(1)!!.label shouldBe "Show window"
-        second.sameStructureAs(first) shouldBe true
+        second.menusChangedSince(first) shouldBe emptyList()
+        second.propertyChangesSince(first).first.keys shouldBe setOf(1)
     }
 
     @Test
@@ -178,11 +182,28 @@ class DBusMenuLayoutTest {
 
         second.childrenOf(0) shouldContainExactly listOf(1, 2, 7, 4)
         second.nodeOf(3).shouldBeNull()
-        second.sameStructureAs(first) shouldBe false
+        second.menusChangedSince(first) shouldBe listOf(0)
+        // The host gets the new item with the layout, not as a changed one.
+        second.propertyChangesSince(first).first shouldBe emptyMap()
         // A click on "busy" from a menu still on screen resolves to it.
         second.clickTarget(3)!!.originalId shouldBe "busy"
         second.clickTarget(7)!!.originalId shouldBe "idle"
         second.clickTarget(999).shouldBeNull()
+    }
+
+    @Test
+    fun `only the menus whose own items changed are listed`() {
+        fun menu(vararg recent: String, extra: Boolean = false) = TrayMenu(listOfNotNull(
+            TrayMenuItem.Submenu("recent", "Recent", recent.map { TrayMenuItem.Standard(it, it) }),
+            TrayMenuItem.Submenu("new", "New", listOf(TrayMenuItem.Standard("n", "n"))).takeIf { extra },
+        ))
+        val ids = AtomicInteger(0)
+        val first = DBusMenuLayout(menu("a", "b"), ids)
+
+        DBusMenuLayout(menu("a", "c"), ids, first).menusChangedSince(first) shouldBe listOf(1)
+        // A submenu that is new itself comes with the menu it appears in.
+        DBusMenuLayout(menu("a", "b", extra = true), ids, first).menusChangedSince(first) shouldBe listOf(0)
+        DBusMenuLayout(menu("b", "a", extra = true), ids, first).menusChangedSince(first) shouldBe listOf(0, 1)
     }
 
     @Test

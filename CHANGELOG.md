@@ -22,7 +22,39 @@ migration section.
   are brought to the same steps. On macOS touchpad movement is added up and its
   momentum left out. Windows does not report the wheel to notification icons.
 
+### Changed
+- Linux: with `maxIconSize = null`, an icon is refused from 64 KiB of pixels
+  below 4096x4096 instead of from exactly that size, see below.
+
 ### Fixed
+- Linux: on Plasma and GNOME, a menu item enabled by the same `setMenu` call
+  that added, removed or moved another item stayed greyed out and could not be
+  clicked. libtray sent only a layout update and left `enabled` out when true,
+  and those hosts keep what they last heard about an item. Changed items now
+  go out with every layout change, and `enabled` is always stated.
+- Linux: on Plasma, a submenu that had been opened once kept its old items
+  when `setMenu` changed them. The layout update always named the root menu,
+  and Plasma refetches only the level it names. It now names each menu whose
+  items changed.
+- Linux: the icon never appeared in qtile. Introspection declared none of the
+  item's properties, and a host that builds its proxy from it could not read
+  any. It now declares every property of the item and the menu, and `NewTitle`.
+- Linux: two sandboxed applications with the same PID in their own namespaces
+  asked for the same generated bus name, and the second got no tray. Another
+  name is now tried. One set through `linuxBusName` is still used as it is.
+- Linux: a watcher that answered the registration with an error, as one that
+  owns its name before it is ready does, was never asked again. It is now
+  retried for about 30 seconds. Registering again also no longer blocks the
+  D-Bus thread, so a watcher that hangs cannot hold up replies or `close()`.
+- Linux: with `maxIconSize = null`, an icon just small enough for the
+  `IconPixmap` property still made the bus daemon disconnect the item at the
+  first `GetAll`, whose reply holds every property in one array.
+- Linux: an initial icon that does not decode left the tray without one and
+  logged nothing. It now logs a warning.
+- Linux: dbusmenu's `GetGroupProperties` without ids answers for every item,
+  `GetProperty` gives the spec's default for a property an item does not set,
+  and the menu object serves `Version`, `TextDirection`, `Status` and
+  `IconThemePath`.
 - Linux: a watcher that appeared while the tray was being created, after the
   registration failed and before the item subscribed to `NameOwnerChanged`, was
   missed, and the icon stayed away until the watcher restarted. The item now

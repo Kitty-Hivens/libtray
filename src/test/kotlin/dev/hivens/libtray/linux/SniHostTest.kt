@@ -120,13 +120,15 @@ class SniHostTest {
         // 4096 x 4096 x 4 bytes is exactly the 64 MiB a D-Bus array may hold,
         // and the a(iiay) around it adds width, height and a length. Sent, it
         // made the bus daemon drop the item at the host's first IconPixmap
-        // query, and a larger one made libdbus abort the process.
+        // query, and a larger one made libdbus abort the process. 4093 x 4099
+        // fits that array, but not the one GetAll puts every property in.
         tray.setIcon(solidPng(4096)) shouldBe false
+        tray.setIcon(solidPngOf(4093, 4099)) shouldBe false
         host.firstIconPixmapSize(name) shouldBe (32 to 32)
 
-        // A row less fits, and the host gets it.
-        tray.setIcon(solidPngOf(4096, 4095)) shouldBe true
-        host.firstIconPixmapSize(name) shouldBe (4096 to 4095)
+        tray.setIcon(solidPngOf(4096, 4091)) shouldBe true
+        host.firstIconPixmapSize(name) shouldBe (4096 to 4091)
+        host.allPropertyTypes(name, DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE).size shouldBe 15
         host.getStringProperty(name, "Status") shouldBe "Active"
     }
 
@@ -396,6 +398,109 @@ class SniHostTest {
         host.menuItemLabel(name, 1) shouldBe "Show window"
         clickMenu(name, 3)
         take(events) shouldBe TrayEvent.MenuItemSelected("exit")
+    }
+
+    @Test
+    fun `a structural change also sends the changed items that stayed`() {
+        val name = "org.libtray.HostTest.ReenabledItem"
+        val tray = open(name)
+        tray.setMenu(TrayMenu(TrayMenuItem.Standard("on", "On"), TrayMenuItem.Standard("off", "Off", enabled = false)))
+        host.watchMenu()
+        host.menuSignals(300)  // what is left of the setMenu above
+
+        // Plasma applies only the properties it is sent to an item it keeps,
+        // so "off" stayed greyed out when it was enabled along with this.
+        tray.setMenu(TrayMenu(
+            TrayMenuItem.Standard("on", "On"), TrayMenuItem.Standard("off", "Off"), TrayMenuItem.Standard("new", "New"),
+        ))
+        host.menuSignals(500) shouldContainExactly listOf("ItemsPropertiesUpdated", "LayoutUpdated 0")
+        // open() used ids 1 to 3, so these are 4 to 6.
+        host.menuItemEnabled(name, 5) shouldBe true
+    }
+
+    @Test
+    fun `a change inside a submenu names that submenu`() {
+        val name = "org.libtray.HostTest.SubmenuUpdate"
+        fun recent(vararg files: String) = TrayMenu(
+            TrayMenuItem.Submenu("recent", "Recent", files.map { TrayMenuItem.Standard(it, it) }),
+        )
+        val tray = open(name)
+        tray.setMenu(recent("a", "b"))
+        host.watchMenu()
+        host.menuSignals(300)  // what is left of the setMenu above
+
+        // Plasma refetches only the level a LayoutUpdated names. The submenu
+        // is 4, after the ids 1 to 3 open() used.
+        tray.setMenu(recent("c", "b"))
+        host.menuSignals(500) shouldContainExactly listOf("LayoutUpdated 4")
+        tray.setMenu(recent("c", "b"))
+        host.menuSignals(300) shouldBe emptyList()
+    }
+
+    @Test
+    fun `GetGroupProperties without ids answers for every item`() {
+        val name = "org.libtray.HostTest.AllGroupProperties"
+        open(name)
+        host.menuGroupIds(name, emptyList()) shouldContainExactly listOf(0, 1, 2, 3)
+        host.menuGroupIds(name, listOf(3, 999)) shouldContainExactly listOf(3)
+    }
+
+    @Test
+    fun `introspection declares every property with the type GetAll gives it`() {
+        val name = "org.libtray.HostTest.DeclaredProperties"
+        open(name)
+
+        // qtile builds its proxy from this and drops an item without them.
+        for ((path, iface) in listOf(
+            DBusTestClient.ITEM_PATH to DBusTestClient.ITEM_IFACE, DBusTestClient.MENU_PATH to "com.canonical.dbusmenu",
+        )) {
+            val declared = Regex("<property name=\"(\\w+)\" type=\"([^\"]+)\"").findAll(host.introspect(name, path))
+                .associate { it.groupValues[1] to it.groupValues[2].first() }
+            val served = host.allPropertyTypes(name, path, iface)
+                .mapValues { (_, type) -> if (type == DBusBindings.DBUS_TYPE_STRUCT) '(' else type.toInt().toChar() }
+            withClue(iface) {
+                declared.isEmpty() shouldBe false
+                declared shouldBe served
+            }
+        }
+    }
+
+    @Test
+    fun `a generated name somebody else owns is replaced by another one`() {
+        // Apps in sandboxes with PID namespaces of their own can share a PID.
+        val prefix = "org.kde.StatusNotifierItem-${ProcessHandle.current().pid()}-"
+        val last = SniTrayImpl.busNameFor(TrayBuilder("probe", solidPng(32))).removePrefix(prefix).toInt()
+        host.requestName("$prefix${last + 1}") shouldBe true
+
+        DBusTestClient.Watcher().use { watcher ->
+            open(linuxBusName = null)
+            val registered = watcher.registrations.poll(2, TimeUnit.SECONDS).shouldNotBeNull()
+            registered shouldStartWith prefix
+            (registered == "$prefix${last + 1}") shouldBe false
+            host.getStringProperty(registered, "Status") shouldBe "Active"
+        }
+    }
+
+    @Test
+    fun `a name the caller chose is not replaced when it is taken`() {
+        val name = "org.libtray.HostTest.TakenName"
+        host.requestName(name) shouldBe true
+        Tray.create(TrayBuilder(title = "taken", iconBytes = solidPng(32), linuxBusName = name)) shouldBe null
+    }
+
+    @Test
+    fun `a watcher that refuses at first is asked again`() {
+        val name = "org.libtray.HostTest.RefusedAtFirst"
+        // Once as the tray is created, and once for a watcher that comes later.
+        DBusTestClient.Watcher(refusals = 2).use { watcher ->
+            open(name)
+            repeat(3) { watcher.registrations.poll(3, TimeUnit.SECONDS) shouldBe name }
+            watcher.registrations.poll(2_500, TimeUnit.MILLISECONDS) shouldBe null
+        }
+        DBusTestClient.Watcher(refusals = 1).use { watcher ->
+            repeat(2) { watcher.registrations.poll(3, TimeUnit.SECONDS) shouldBe name }
+            watcher.registrations.poll(1_500, TimeUnit.MILLISECONDS) shouldBe null
+        }
     }
 
     @Test

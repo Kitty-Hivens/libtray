@@ -192,6 +192,43 @@ internal class DBusTestClient : AutoCloseable {
             Pixmap(width, height, IntArray(width * height) { i -> bytes.get(ARGB_NETWORK_ORDER, i * 4L) })
         }
 
+    /** The D-Bus type codes of everything `GetAll` returns for [iface] on [path], by property. */
+    fun allPropertyTypes(destination: String, path: String, iface: String): Map<String, Byte> =
+        call(destination, path, "org.freedesktop.DBus.Properties", "GetAll", listOf(Arg.Str(iface))) { reply, arena ->
+            val entries = recurse(firstArg(reply, arena), arena)
+            val types = LinkedHashMap<String, Byte>()
+            while (argType(entries) != DBusBindings.DBUS_TYPE_INVALID) {
+                val entry = recurse(entries, arena)
+                val name = readString(entry, arena)
+                bindings.handle("dbus_message_iter_next").invokeExact(entry) as Int
+                types[name] = argType(recurse(entry, arena))
+                bindings.handle("dbus_message_iter_next").invokeExact(entries) as Int
+            }
+            types
+        }
+
+    /** The item ids `GetGroupProperties` answers for [ids]. */
+    fun menuGroupIds(destination: String, ids: List<Int>): List<Int> =
+        call(destination, MENU_PATH, "com.canonical.dbusmenu", "GetGroupProperties",
+            listOf(Arg.Int32Array(ids), Arg.EmptyStringArray)) { reply, arena ->
+            val entries = recurse(firstArg(reply, arena), arena)
+            val found = mutableListOf<Int>()
+            while (argType(entries) != DBusBindings.DBUS_TYPE_INVALID) {
+                found += readInt(recurse(entries, arena), arena)
+                bindings.handle("dbus_message_iter_next").invokeExact(entries) as Int
+            }
+            found
+        }
+
+    /** The `enabled` dbusmenu reports for menu item [id]. Fails when it is no boolean. */
+    fun menuItemEnabled(destination: String, id: Int): Boolean =
+        call(destination, MENU_PATH, "com.canonical.dbusmenu", "GetProperty",
+            listOf(Arg.Int32(id), Arg.Str("enabled"))) { reply, arena ->
+            val value = recurse(firstArg(reply, arena), arena)
+            check(argType(value) == DBusBindings.DBUS_TYPE_BOOLEAN) { "enabled is no boolean" }
+            readInt(value, arena) != 0
+        }
+
     /** The `label` dbusmenu reports for menu item [id]. */
     fun menuItemLabel(destination: String, id: Int): String =
         call(destination, MENU_PATH, "com.canonical.dbusmenu", "GetProperty",
@@ -208,7 +245,10 @@ internal class DBusTestClient : AutoCloseable {
         check((bindings.handle("dbus_error_is_set").invokeExact(error) as Int) == 0) { "AddMatch failed: ${errorText(error)}" }
     }
 
-    /** The members of the dbusmenu signals that arrive within [waitMs], in order. */
+    /**
+     * The dbusmenu signals that arrive within [waitMs], in order. A
+     * LayoutUpdated comes as "LayoutUpdated N", N being the menu it names.
+     */
     fun menuSignals(waitMs: Long): List<String> {
         val members = mutableListOf<String>()
         val deadline = System.nanoTime() + waitMs * 1_000_000
@@ -225,7 +265,12 @@ internal class DBusTestClient : AutoCloseable {
                     val fromMenu = iface.address() != 0L &&
                         iface.reinterpret(Long.MAX_VALUE).getString(0) == "com.canonical.dbusmenu"
                     if (type == DBusBindings.DBUS_MESSAGE_TYPE_SIGNAL && fromMenu && member.address() != 0L) {
-                        members += member.reinterpret(Long.MAX_VALUE).getString(0)
+                        val name = member.reinterpret(Long.MAX_VALUE).getString(0)
+                        members += if (name != "LayoutUpdated") name else Arena.ofConfined().use { arena ->
+                            val args = firstArg(msg, arena)
+                            bindings.handle("dbus_message_iter_next").invokeExact(args) as Int  // skip revision
+                            "$name ${readInt(args, arena)}"
+                        }
                     }
                 } finally {
                     bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
@@ -375,8 +420,14 @@ internal class DBusTestClient : AutoCloseable {
      *
      * [hosts] is how many tray hosts it claims to have. Null stands for a
      * watcher without the property, which answers the query with an error.
+     * The first [refusals] registrations get an error too, as from a watcher
+     * that owns its name before it is ready. They are still recorded.
      */
-    class Watcher(private val name: String = WATCHER_NAME, @Volatile private var hosts: Int? = 1) : AutoCloseable {
+    class Watcher(
+        private val name: String = WATCHER_NAME,
+        @Volatile private var hosts: Int? = 1,
+        private var refusals: Int = 0,
+    ) : AutoCloseable {
         private val signals = LinkedBlockingQueue<String>()
         val registrations = LinkedBlockingQueue<String>()
         private val client = DBusTestClient()
@@ -465,10 +516,12 @@ internal class DBusTestClient : AutoCloseable {
                 if (member == "RegisterStatusNotifierItem") {
                     registrations.add(client.readString(client.firstArg(msg, arena), arena))
                 }
-                val reply = if (member == "Get") {
-                    hostReply(msg, arena)
-                } else {
-                    b.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment
+                val reply = when {
+                    member == "Get" -> hostReply(msg, arena)
+                    member == "RegisterStatusNotifierItem" && refusals-- > 0 -> b.handle("dbus_message_new_error").invokeExact(
+                        msg, arena.allocateUtf8("org.freedesktop.DBus.Error.UnknownObject"), arena.allocateUtf8("not ready"),
+                    ) as MemorySegment
+                    else -> b.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment
                 }
                 b.handle("dbus_connection_send").invokeExact(
                     client.connection, reply, arena.allocate(ValueLayout.JAVA_INT),

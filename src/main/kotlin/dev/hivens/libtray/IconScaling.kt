@@ -180,11 +180,11 @@ internal object IconScaling {
     const val MAX_DECODED_PIXELS: Long = 4096L * 4096
 
     /**
-     * What subsampling aims under: a 4096-pixel row below [MAX_DECODED_PIXELS],
-     * so the result also fits a single D-Bus array on Linux, where the
-     * `IconPixmap` entry adds a few bytes to the pixels.
+     * What subsampling aims under: 64 KiB of pixels below [MAX_DECODED_PIXELS],
+     * so the result also fits a single D-Bus array on Linux, which the pixels
+     * share with the item's other properties.
      */
-    private const val MAX_SUBSAMPLED_PIXELS: Long = MAX_DECODED_PIXELS - 4096
+    private const val MAX_SUBSAMPLED_PIXELS: Long = MAX_DECODED_PIXELS - 64 * 1024 / 4
 
     /**
      * The column and row steps that bring a [width] x [height] image under
