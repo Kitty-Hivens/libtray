@@ -70,8 +70,9 @@ public sealed interface TrayEvent {
     public data class Scrolled(val direction: ScrollDirection, val steps: Int) : TrayEvent
 
     /**
-     * [Tray.hasHost] changed to [hasHost]. Fired on Linux only, since the
-     * other platforms always have a place for the icon.
+     * [Tray.hasHost] changed to [hasHost]. Fired on Linux as tray hosts come
+     * and go, and on Windows when the notification area takes an icon it could
+     * not take before. Never on macOS, which always has a place for it.
      *
      * A desktop shell that restarts takes its tray away and brings it back
      * within seconds, which arrives as two of these. Wait a little before

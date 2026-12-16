@@ -47,7 +47,11 @@ public interface Tray : AutoCloseable {
      * tray hosts, and false while there is no watcher or no session bus. It
      * does not promise that the icon is in sight, as a host may keep it in an
      * overflow list. A watcher that answers without saying counts as having a
-     * host. On Windows and macOS it is true for as long as the tray is open.
+     * host. On Windows it is whether the notification area took the icon,
+     * which it does not before Explorer is up at login. Until then the setters
+     * return false, but what they set is shown once it is. An Explorer that
+     * crashes is only noticed when it comes back. On macOS it is true for as
+     * long as the tray is open.
      *
      * [TrayEvent.HostChanged] reports changes. Subscribe first and read this
      * afterwards, so a change in between is not missed.
@@ -120,8 +124,9 @@ public interface Tray : AutoCloseable {
         /**
          * Detect the host OS, instantiate the matching backend, and return
          * a live [Tray]. Returns null when no backend is available — either
-         * the OS isn't recognised, the platform's tray service isn't
-         * running, or the backend's native libraries can't be resolved.
+         * the OS isn't recognised, Linux has no session bus, or the
+         * backend's native libraries can't be resolved. A desktop that has no
+         * tray yet is not such a case, see [Tray.hasHost].
          * Callers should treat null as "tray UX not available, degrade
          * gracefully" (hide the menu item, don't crash).
          *

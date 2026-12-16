@@ -55,6 +55,7 @@ internal class Win32Bindings private constructor(
         // another thread -- the cross-thread way out of TrackPopupMenu.
         const val WM_CANCELMODE: Int = 0x001F
         const val WM_COMMAND:  Int = 0x0111
+        const val WM_TIMER:    Int = 0x0113
         const val WM_USER:     Int = 0x0400  // Shell_NotifyIcon callback base; we use WM_USER + 1
 
         // Mouse messages forwarded by Shell_NotifyIcon as the lParam of WM_USER+1.
@@ -180,6 +181,20 @@ internal class Win32Bindings private constructor(
                     ValueLayout.JAVA_INT,   // DWORD action
                     ValueLayout.ADDRESS,    // PCHANGEFILTERSTRUCT (NULL)
                 ),
+            ),
+
+            Triple("SetTimer",
+                ValueLayout.JAVA_LONG,                                      // UINT_PTR, 0 on failure
+                listOf(
+                    ValueLayout.ADDRESS,    // HWND
+                    ValueLayout.JAVA_LONG,  // UINT_PTR nIDEvent
+                    ValueLayout.JAVA_INT,   // UINT uElapse, milliseconds
+                    ValueLayout.ADDRESS,    // TIMERPROC (NULL = post WM_TIMER)
+                ),
+            ),
+            Triple("KillTimer",
+                ValueLayout.JAVA_INT,                                       // BOOL
+                listOf(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),         // HWND, UINT_PTR
             ),
 
             // ── shell32: tray icon ─────────────────────────────────────────
