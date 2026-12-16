@@ -56,4 +56,31 @@ public sealed interface TrayEvent {
      * making a selection.
      */
     public data class MenuItemSelected(val id: String) : TrayEvent
+
+    /**
+     * The user scrolled over the icon by [steps] wheel notches, always at
+     * least 1. Touchpad movement is added up to whole steps.
+     *
+     * Fired on macOS, and on Linux when the tray host passes scrolling on,
+     * which not every host does. SNI hosts disagree on the unit and the sign
+     * of what they send, so libtray tells them apart by size, and the first
+     * slow touchpad movement over a Qt based host can be misread. Never fired
+     * on Windows, whose notification area does not report the wheel.
+     */
+    public data class Scrolled(val direction: ScrollDirection, val steps: Int) : TrayEvent
+
+    /**
+     * [Tray.hasHost] changed to [hasHost]. Fired on Linux as tray hosts come
+     * and go, and on Windows when the notification area takes an icon it could
+     * not take before. Never on macOS, which always has a place for it.
+     *
+     * A desktop shell that restarts takes its tray away and brings it back
+     * within seconds, which arrives as two of these. Wait a little before
+     * acting on a false one, such as before showing a window hidden to the
+     * tray.
+     */
+    public data class HostChanged(val hasHost: Boolean) : TrayEvent
+
+    /** Which way a [Scrolled] went, as the system reports it after any natural scrolling setting. */
+    public enum class ScrollDirection { UP, DOWN, LEFT, RIGHT }
 }

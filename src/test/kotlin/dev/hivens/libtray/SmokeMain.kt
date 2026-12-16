@@ -33,9 +33,13 @@ import javax.imageio.ImageIO
  *      appear: "Click me (noop)" + "Exit", separated by a horizontal line.
  *   6. Middle-click the icon. Stdout should print
  *      `[smoke] event: MiddleActivated`.
- *   7. Open the menu again and click "Click me (noop)". Stdout should print
+ *   7. On Linux and macOS, scroll over the icon both ways. Stdout should print
+ *      `[smoke] event: Scrolled UP by 1` or `DOWN`, matching the direction.
+ *   8. On Linux, stop the tray host. Stdout should print
+ *      `[smoke] event: HostChanged hasHost=false`, and `true` once it is back.
+ *   9. Open the menu again and click "Click me (noop)". Stdout should print
  *      `[smoke] event: MenuItemSelected id=noop`.
- *   8. Open the menu again, click "Exit". Stdout should print
+ *  10. Open the menu again, click "Exit". Stdout should print
  *      `id=exit` and the program should terminate cleanly.
  *
  * Per-OS prerequisites covered in the failure message below.
@@ -106,6 +110,8 @@ fun main() {
                 println("[smoke] event: MenuItemSelected id=${event.id}")
                 if (event.id == "exit") exitFlag.countDown()
             }
+            is TrayEvent.Scrolled          -> println("[smoke] event: Scrolled ${event.direction} by ${event.steps}")
+            is TrayEvent.HostChanged       -> println("[smoke] event: HostChanged hasHost=${event.hasHost}")
         }
     }
 
@@ -114,6 +120,7 @@ fun main() {
         runCatching { tray.close() }
     })
 
+    println("[smoke] hasHost=${tray.hasHost}")
     println("[smoke] tray live. Click / right-click / Ctrl-C to test. Tray will stay until SIGINT.")
 
     val osName = System.getProperty("os.name", "").lowercase()

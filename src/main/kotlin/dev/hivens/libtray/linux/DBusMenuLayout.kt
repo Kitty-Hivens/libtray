@@ -19,10 +19,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * one. Every host matches the items it shows by id, so an item that is still
  * in the menu, by its [MenuItemKey], keeps the id it had. An item new to the
  * menu takes the next number from [ids], which a tray shares across all its
- * layouts, so an id never comes back with another meaning. A layout whose
- * shape matches the previous one ([sameStructureAs]) only needs its changed
- * properties sent, so hosts update the menu they built instead of rebuilding
- * it.
+ * layouts, so an id never comes back with another meaning. Hosts are told what
+ * changed in the items that stayed ([propertyChangesSince]) and which menus
+ * gained, lost or moved items ([menusChangedSince]), so they update the menu
+ * they built instead of rebuilding it.
  *
  * Items dropped from the menu stay resolvable through [clickTarget] for a
  * while, since a host can still have the previous menu on screen and the user
@@ -103,21 +103,25 @@ internal class DBusMenuLayout(menu: TrayMenu?, ids: AtomicInteger = AtomicIntege
     /** Children of [parent] — empty list when leaf or unknown id. */
     fun childrenOf(parent: Int): List<Int> = childrenByParent[parent] ?: emptyList()
 
-    /** Whether [other] has the same items, of the same kinds, in the same places, so only properties can differ. */
-    fun sameStructureAs(other: DBusMenuLayout): Boolean =
-        childrenByParent == other.childrenByParent &&
-            nodesById.all { (id, node) -> other.nodesById[id]?.kind == node.kind }
+    /**
+     * The root and submenus [previous] had too whose own items differ, by id.
+     * Each needs a `LayoutUpdated` of its own: Plasma refetches only the level
+     * the signal names. A submenu new to the menu is not listed, since the
+     * host fetches it with the menu it appears in.
+     */
+    fun menusChangedSince(previous: DBusMenuLayout): List<Int> =
+        nodesById.keys.filter { it in previous.nodesById && childrenOf(it) != previous.childrenOf(it) }.sorted()
 
     /**
-     * What changed since [previous], which has the same structure: for each
-     * item whose properties differ, its full new set, and the names of the
-     * properties it no longer has (back to their spec default). The two parts
-     * of an `ItemsPropertiesUpdated` signal.
+     * What changed in the items [previous] had too: for each one whose
+     * properties differ, its full new set, and the names of the properties it
+     * no longer has (back to their spec default). The two parts of an
+     * `ItemsPropertiesUpdated` signal.
      */
     fun propertyChangesSince(previous: DBusMenuLayout): Pair<Map<Int, Map<String, PropertyValue>>, Map<Int, List<String>>> {
         val updated = LinkedHashMap<Int, Map<String, PropertyValue>>()
         val removed = LinkedHashMap<Int, List<String>>()
-        for (id in nodesById.keys.sorted()) {
+        for (id in nodesById.keys.filter { it in previous.nodesById }.sorted()) {
             val now = propertiesOf(id)
             val before = previous.propertiesOf(id)
             if (now == before) continue
@@ -135,19 +139,19 @@ internal class DBusMenuLayout(menu: TrayMenu?, ids: AtomicInteger = AtomicIntege
      */
     fun propertiesOf(id: Int): Map<String, PropertyValue> {
         val node = nodesById[id] ?: return emptyMap()
-        // Per dbusmenu spec: properties default to spec values when absent,
-        // so we only emit non-default fields. label and enabled are
-        // load-bearing for every item; type and children-display vary.
+        // Absent properties have their spec default, so most are left out. Not
+        // enabled: hosts that keep an item by its id only apply what they are
+        // sent, and one that was disabled before would stay greyed out.
         val props = LinkedHashMap<String, PropertyValue>()
         when (node.kind) {
             NodeKind.Standard -> {
                 props["label"] = PropertyValue.Str(wireLabel(node.label))
-                if (!node.enabled) props["enabled"] = PropertyValue.Bool(false)
+                props["enabled"] = PropertyValue.Bool(node.enabled)
             }
             NodeKind.Submenu -> {
                 if (node.id != 0) {
                     props["label"] = PropertyValue.Str(wireLabel(node.label))
-                    if (!node.enabled) props["enabled"] = PropertyValue.Bool(false)
+                    props["enabled"] = PropertyValue.Bool(node.enabled)
                 }
                 props["children-display"] = PropertyValue.Str("submenu")
             }
@@ -185,15 +189,29 @@ internal class DBusMenuLayout(menu: TrayMenu?, ids: AtomicInteger = AtomicIntege
     internal sealed interface PropertyValue {
         data class Str(val value: String) : PropertyValue
         data class Bool(val value: Boolean) : PropertyValue
+        data class Int32(val value: Int) : PropertyValue
     }
 
-    private companion object {
+    internal companion object {
         /**
          * How many dropped items stay clickable. A host shows at most the
          * menu it fetched last, so this only has to outlast a few quick
          * setMenu calls while one is open, and it caps the memory an app that
          * churns item ids can pin.
          */
-        const val MAX_RETIRED = 256
+        private const val MAX_RETIRED = 256
+
+        /** What the dbusmenu spec says a property an item does not set is worth. */
+        val SPEC_DEFAULTS: Map<String, PropertyValue> = mapOf(
+            "type" to PropertyValue.Str("standard"),
+            "label" to PropertyValue.Str(""),
+            "enabled" to PropertyValue.Bool(true),
+            "visible" to PropertyValue.Bool(true),
+            "icon-name" to PropertyValue.Str(""),
+            "toggle-type" to PropertyValue.Str(""),
+            "toggle-state" to PropertyValue.Int32(-1),
+            "children-display" to PropertyValue.Str(""),
+            "disposition" to PropertyValue.Str("normal"),
+        )
     }
 }

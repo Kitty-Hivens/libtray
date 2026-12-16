@@ -113,6 +113,87 @@ class Win32TrayTest {
     }
 
     @Test
+    fun `a tray created before the shell is up shows its icon once it is`() {
+        Win32TrayImpl.shellHook = { false }
+        val tray = try {
+            open()
+        } catch (t: Throwable) {
+            Win32TrayImpl.shellHook = null
+            throw t
+        }
+        val events = LinkedBlockingQueue<TrayEvent>()
+        tray.onEvent { events.add(it) }
+        try {
+            tray.isOpen shouldBe true
+            tray.hasHost shouldBe false
+            tray.setTooltip("too early") shouldBe false
+            // Still refused at the first retry, so the second one has to come too.
+            events.poll(1_500, TimeUnit.MILLISECONDS) shouldBe null
+
+            Win32TrayImpl.shellHook = null
+            events.poll(3, TimeUnit.SECONDS) shouldBe TrayEvent.HostChanged(true)
+            tray.hasHost shouldBe true
+            tray.setTooltip("in time") shouldBe true
+        } finally {
+            Win32TrayImpl.shellHook = null
+            tray.close()
+        }
+        tray.hasHost shouldBe false
+    }
+
+    @Test
+    fun `a shell that hangs while the tray is created does not cost the tray`() {
+        // Shell_NotifyIcon blocks for seconds on an Explorer that does not
+        // answer, longer than create() waits.
+        val answers = CountDownLatch(1)
+        Win32TrayImpl.shellHook = { answers.await(); true }
+        try {
+            val tray = open()
+            val events = LinkedBlockingQueue<TrayEvent>()
+            tray.onEvent { events.add(it) }
+            try {
+                tray.isOpen shouldBe true
+                tray.hasHost shouldBe false
+
+                answers.countDown()
+                events.poll(3, TimeUnit.SECONDS) shouldBe TrayEvent.HostChanged(true)
+                tray.hasHost shouldBe true
+                tray.setTooltip("answered") shouldBe true
+            } finally {
+                answers.countDown()
+                tray.close()
+            }
+        } finally {
+            answers.countDown()
+            Win32TrayImpl.shellHook = null
+        }
+    }
+
+    @Test
+    fun `a TaskbarCreated with the icon still in place changes nothing`() {
+        val tray = open()
+        val events = LinkedBlockingQueue<TrayEvent>()
+        tray.onEvent { events.add(it) }
+        val bindings = Win32Bindings.load() ?: error("user32 not loadable")
+        try {
+            tray.hasHost shouldBe true
+            // What a DPI change sends.
+            val taskbarCreated = Arena.ofConfined().use { tmp ->
+                bindings.handle("RegisterWindowMessageW").invokeExact(tmp.allocateFrom("TaskbarCreated", StandardCharsets.UTF_16LE)) as Int
+            }
+            val posted = bindings.handle("PostMessageW")
+                .invokeExact((tray as Win32TrayImpl).windowHandle, taskbarCreated, 0L, 0L) as Int
+            (posted != 0) shouldBe true
+            events.poll(1, TimeUnit.SECONDS) shouldBe null
+            tray.hasHost shouldBe true
+            tray.setTooltip("still there") shouldBe true
+        } finally {
+            bindings.arena.close()
+            tray.close()
+        }
+    }
+
+    @Test
     fun `a WM_CLOSE from another process leaves the tray working`() {
         val tray = open()
         val events = LinkedBlockingQueue<TrayEvent>()

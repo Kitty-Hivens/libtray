@@ -30,7 +30,7 @@ import kotlin.system.exitProcess
  * binding every downcall, decoding every kind of icon in [ICON_FIXTURES] to
  * the pixels the JVM gets and showing it at the right size, scaling an
  * oversized one, the watcher registration, host clicks and a menu click
- * reaching the listener, and close(). Exit code 0 means every step passed.
+ * and a scroll reaching the listener, the host going away, and close(). Exit code 0 means every step passed.
  */
 fun main() {
     startWatchdog()
@@ -48,7 +48,8 @@ fun main() {
         ),
     ) ?: fail("Tray.create returned null")
     tray.onEvent { events.add(it) }
-    step("created")
+    if (!tray.hasHost) fail("hasHost is false with a host registered")
+    step("created, tray host found")
 
     if (watcher.registrations.poll(3, TimeUnit.SECONDS) != name) fail("item did not register with the watcher")
     step("registered with the watcher")
@@ -79,6 +80,11 @@ fun main() {
     host.callNoResult(name, DBusTestClient.MENU_PATH, "com.canonical.dbusmenu", "Event",
         listOf(Arg.Int32(2), Arg.Str("clicked"), Arg.VariantInt32(0), Arg.UInt32(0)))
     expect(events, TrayEvent.MenuItemSelected("exit"))
+    host.callNoResult(name, DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE, "Scroll",
+        listOf(Arg.Int32(120), Arg.Str("vertical")))
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1))
+    watcher.removeHost()
+    expect(events, TrayEvent.HostChanged(false))
 
     tray.close()
     if (tray.isOpen) fail("still open after close()")

@@ -55,6 +55,7 @@ internal class Win32Bindings private constructor(
         // another thread -- the cross-thread way out of TrackPopupMenu.
         const val WM_CANCELMODE: Int = 0x001F
         const val WM_COMMAND:  Int = 0x0111
+        const val WM_TIMER:    Int = 0x0113
         const val WM_USER:     Int = 0x0400  // Shell_NotifyIcon callback base; we use WM_USER + 1
 
         // Mouse messages forwarded by Shell_NotifyIcon as the lParam of WM_USER+1.
@@ -182,6 +183,20 @@ internal class Win32Bindings private constructor(
                 ),
             ),
 
+            Triple("SetTimer",
+                ValueLayout.JAVA_LONG,                                      // UINT_PTR, 0 on failure
+                listOf(
+                    ValueLayout.ADDRESS,    // HWND
+                    ValueLayout.JAVA_LONG,  // UINT_PTR nIDEvent
+                    ValueLayout.JAVA_INT,   // UINT uElapse, milliseconds
+                    ValueLayout.ADDRESS,    // TIMERPROC (NULL = post WM_TIMER)
+                ),
+            ),
+            Triple("KillTimer",
+                ValueLayout.JAVA_INT,                                       // BOOL
+                listOf(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG),         // HWND, UINT_PTR
+            ),
+
             // ── shell32: tray icon ─────────────────────────────────────────
             Triple("Shell_NotifyIconW",
                 ValueLayout.JAVA_INT,                                       // BOOL
@@ -286,6 +301,9 @@ internal class Win32Bindings private constructor(
          * Spec allows multiple ids per HWND; we don't need them.
          */
         const val TRAY_ICON_UID: Int = 1
+
+        /** `ERROR_TIMEOUT` from winerror.h, left by a Shell_NotifyIcon the shell did not answer in time. */
+        const val ERROR_TIMEOUT: Int = 1460
 
         /** Custom message id Shell_NotifyIcon dispatches to our WndProc. */
         const val WM_TRAY_CALLBACK: Int = WM_USER + 1

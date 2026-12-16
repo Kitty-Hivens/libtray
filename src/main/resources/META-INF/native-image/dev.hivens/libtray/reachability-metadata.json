@@ -52,6 +52,7 @@
   "foreign": {
     "downcalls": [
       { "returnType": "jboolean", "parameterTypes": ["void*", "void*", "void*", "void*"] },
+      { "returnType": "jdouble", "parameterTypes": ["void*", "void*"] },
       { "returnType": "jint", "parameterTypes": ["jint", "void*"], "options": { "captureCallState": true } },
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "jint", "jint", "jint", "void*", "void*"] },
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "jint", "void*"], "options": { "captureCallState": true } },
@@ -61,6 +62,7 @@
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "void*", "void*"] },
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "void*"] },
       { "returnType": "jint", "parameterTypes": ["void*", "jint"] },
+      { "returnType": "jint", "parameterTypes": ["void*", "jlong"] },
       { "returnType": "jint", "parameterTypes": ["void*", "void*", "jint", "jint"], "options": { "captureCallState": true } },
       { "returnType": "jint", "parameterTypes": ["void*", "void*", "jint", "void*"] },
       { "returnType": "jint", "parameterTypes": ["void*", "void*", "void*"] },
@@ -68,6 +70,7 @@
       { "returnType": "jint", "parameterTypes": ["void*"] },
       { "returnType": "jint", "parameterTypes": [] },
       { "returnType": "jlong", "parameterTypes": ["void*", "jint", "jlong", "jlong"] },
+      { "returnType": "jlong", "parameterTypes": ["void*", "jlong", "jint", "void*"] },
       { "returnType": "jlong", "parameterTypes": ["void*", "void*"] },
       { "returnType": "jlong", "parameterTypes": ["void*"] },
       { "returnType": "jshort", "parameterTypes": ["void*"], "options": { "captureCallState": true } },

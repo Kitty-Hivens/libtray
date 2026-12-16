@@ -57,6 +57,8 @@ platform keeps to itself differs. Put anything essential in the menu:
 | `Activated` (primary click) | yes                      | yes     | when `macosMenuOnPrimaryClick` is false or no menu is set, otherwise the click opens the menu |
 | `MiddleActivated`           | yes                      | yes     | yes                                                                                           |
 | `MenuRequested`             | depends on the tray host | yes     | yes                                                                                           |
+| `Scrolled`                  | depends on the tray host | no      | yes                                                                                           |
+| `HostChanged`               | yes                      | yes     | no                                                                                            |
 </details>
 
 <details>
@@ -164,6 +166,22 @@ if (tray != null) {
 }
 ```
 
+Before hiding the last window to the tray, check that there is a tray to
+show the icon. On Linux there may be none, or it may go away later, and on
+Windows an application started at login can be ahead of Explorer:
+
+```kotlin
+tray.onEvent { event ->
+    if (event is TrayEvent.HostChanged) scheduleTrayCheck()
+}
+if (tray.hasHost) hideMainWindow()
+```
+
+A desktop shell that restarts is gone for a few seconds, so give it that
+long and look at `hasHost` again before bringing a window back. `hasHost` is
+the StatusNotifierWatcher's answer on Linux, and as right as the watcher is.
+On macOS it is true while the tray is open.
+
 For Flatpak on Linux, set `linuxBusName` to a unique name within your
 application ID's D-Bus namespace:
 
@@ -193,6 +211,16 @@ null). Single-instance apps can use a fixed name as shown.
 
 <details>
   <summary>Migrating</summary>
+
+### From 0.3.0
+
+`TrayEvent` gained `Scrolled` and `HostChanged`. A Kotlin `when` or a Java
+`switch` that lists every event without an `else` or `default` stops
+compiling until it handles them. `Tray` gained `hasHost`, which a class
+implementing `Tray`, such as a test double, has to provide.
+
+On Windows, `Tray.create` returns a tray when Explorer is not up yet, where it
+used to return null. Its `hasHost` is false until the icon is shown.
 
 ### From 0.2.0
 

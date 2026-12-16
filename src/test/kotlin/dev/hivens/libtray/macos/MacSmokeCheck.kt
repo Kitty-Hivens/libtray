@@ -37,8 +37,13 @@ import kotlin.system.exitProcess
  *  - create, update, and fire a menu item through AppKit
  *  - an oversized icon reaches the status button scaled to 256 px
  *  - a second tray's menu item reaches that tray, not the first
- *  - primary press and release with macosMenuOnPrimaryClick false: Activated
+ *  - bytes that are no icon replace it with the text placeholder
+ *  - a setter on the main thread comes after the ones other threads queued
+ *  - a tray in an application that is set up keeps its activation policy
+ *  - primary press and release with macosMenuOnPrimaryClick false: Activated,
+ *    and nothing when the release is away from the icon
  *  - middle release: MiddleActivated
+ *  - wheel and touchpad scrolling in each direction: Scrolled
  *  - a press on the button itself, as VoiceOver does: Activated
  *  - right press opens the menu, and close() from the MenuRequested listener
  *    tears the item down while the menu is still tracking
@@ -77,6 +82,27 @@ fun main() {
     if (tray.setIcon(ByteArray(0))) fail("setIcon with no bytes returned true")
     if (shownIconWidth(bindings, tray.statusButtonHandle) != shownWidth) fail("setIcon with no bytes replaced the icon")
     step("setIcon with no bytes refused, icon kept")
+
+    // The button draws image and title side by side, so the placeholder only
+    // stands in for the icon when the image is gone.
+    tray.setIcon(byteArrayOf(1, 2, 3))
+    val msgSend = bindings.handle("objc_msgSend_id")
+    val leftover = msgSend.invokeExact(tray.statusButtonHandle, bindings.sel("image")) as MemorySegment
+    if (leftover.address() != 0L) fail("bytes that are no icon left the old image beside the placeholder")
+    val title = msgSend.invokeExact(tray.statusButtonHandle, bindings.sel("title")) as MemorySegment
+    val titleText = (msgSend.invokeExact(title, bindings.sel("UTF8String")) as MemorySegment).reinterpret(Long.MAX_VALUE).getString(0)
+    if (titleText.isEmpty()) fail("bytes that are no icon left neither an image nor the placeholder")
+    check(tray.setIcon(solidPng(22))) { "setIcon after bytes that are no icon" }
+    if (shownIconWidth(bindings, tray.statusButtonHandle) != 22L) fail("the icon did not come back after the placeholder")
+    step("bytes that are no icon show the placeholder alone")
+
+    // No loop runs yet, so what the other thread queues is still waiting when
+    // the main thread makes its own change.
+    Thread { tray.setTooltip("older") }.apply { start(); join() }
+    check(tray.setTooltip("newer")) { "setTooltip on the main thread" }
+    runMainLoopFor(bindings, 0.2)
+    if (tray.shownTooltip() != "newer") fail("an older setTooltip from another thread won over the main thread's")
+    step("setters keep their order across threads")
     check(tray.setMenu(menu())) { "setMenu" }
 
     // [menu performActionForItemAtIndex:0] sends the item's action to its
@@ -116,6 +142,17 @@ fun main() {
     bindings.handle("objc_release").invokeExact(noopItem) as Unit
     check(tray.setMenu(menu())) { "setMenu back to the first menu" }
 
+    // What SWT and GLFW look like: an application with a Dock icon whose
+    // events the toolkit pumps itself, so [NSApp isRunning] says no.
+    val application = msgSend.invokeExact(bindings.cls("NSApplication"), bindings.sel("sharedApplication")) as MemorySegment
+    val setPolicy = bindings.handle("objc_msgSend_void_long")
+    setPolicy.invokeExact(application, bindings.sel("setActivationPolicy:"), NS_APP_POLICY_REGULAR) as Unit
+    openTray(menuOnPrimaryClick = false).close()
+    val policy = bindings.handle("objc_msgSend_long").invokeExact(application, bindings.sel("activationPolicy")) as Long
+    if (policy != NS_APP_POLICY_REGULAR) fail("creating a tray changed the activation policy to $policy")
+    setPolicy.invokeExact(application, bindings.sel("setActivationPolicy:"), ObjcBindings.NS_APP_POLICY_ACCESSORY) as Unit
+    step("creating a tray left a regular application regular")
+
     // A second tray built the same way must get its own menu clicks. Its items
     // would carry the same tags as the first tray's if tags were per tray.
     val other = openTray(menuOnPrimaryClick = false)
@@ -135,9 +172,44 @@ fun main() {
     clicks.send(overlay, "mouseDown:", NS_LEFT_MOUSE_DOWN)
     clicks.send(overlay, "mouseUp:", NS_LEFT_MOUSE_UP)
     expect(events, TrayEvent.Activated, "primary click")
+    clicks.sendAt(overlay, "mouseDown:", NS_LEFT_MOUSE_DOWN, x = 5.0, y = 5.0)
+    clicks.sendAt(overlay, "mouseUp:", NS_LEFT_MOUSE_UP, x = 5.0, y = 5.0)
+    expect(events, TrayEvent.Activated, "primary click with the release over the icon")
+    clicks.sendAt(overlay, "mouseDown:", NS_LEFT_MOUSE_DOWN, x = 5.0, y = 5.0)
+    clicks.sendAt(overlay, "mouseUp:", NS_LEFT_MOUSE_UP, x = 5.0, y = -300.0)
+    val calledOff = events.poll(300, TimeUnit.MILLISECONDS)
+    if (calledOff != null) fail("a press released away from the icon still fired $calledOff")
+    step("a press released away from the icon fires nothing")
 
     clicks.send(overlay, "otherMouseUp:", NS_OTHER_MOUSE_UP, button = 2)
     expect(events, TrayEvent.MiddleActivated, "middle click")
+
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = 1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "wheel up")
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = -1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.DOWN, 1), "wheel down")
+    clicks.scroll(overlay, CG_SCROLL_LINES, horizontal = 1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.LEFT, 1), "wheel left")
+    clicks.scroll(overlay, CG_SCROLL_LINES, horizontal = -1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.RIGHT, 1), "wheel right")
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = 7)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "an accelerated wheel notch")
+    // 30 points are short of a step, 60 complete one.
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "touchpad up")
+    val extraScroll = events.poll(200, TimeUnit.MILLISECONDS)
+    if (extraScroll != null) fail("60 points of touchpad movement also fired $extraScroll")
+    // 20 points are left over. A new gesture drops them, so its 30 are no step
+    // yet, and neither are momentum or the smaller axis counted.
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30, phase = CG_PHASE_BEGAN)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 80, momentumPhase = CG_MOMENTUM_CONTINUES)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 1, horizontal = 2)
+    val tooEarly = events.poll(200, TimeUnit.MILLISECONDS)
+    if (tooEarly != null) fail("a new gesture short of a step, or momentum, fired $tooEarly")
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 10)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "a gesture that completes its step")
+    if (!tray.hasHost) fail("hasHost is false on an open macOS tray")
 
     // Button actions this soon after overlay activity are dropped on purpose.
     Thread.sleep(700)
@@ -224,7 +296,8 @@ private fun runMainLoopFor(bindings: ObjcBindings, seconds: Double) {
  * then is wrapped by `[NSEvent eventWithCGEvent:]`. Creating a `CGEvent` does
  * not post it, so no permission is involved. The two call shapes here that the
  * library itself does not use are registered for GraalVM native image under
- * the test resources.
+ * the test resources, as are those that create scroll events and events at a
+ * position in a window.
  */
 private class SyntheticClicks(private val bindings: ObjcBindings) {
     private val arena = Arena.ofShared()
@@ -246,6 +319,56 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
     // void CGEventSetFlags(CGEventRef, CGEventFlags)
     private val setFlags = bind("CGEventSetFlags", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
 
+    // CGEventRef CGEventCreateScrollWheelEvent2(CGEventSourceRef, CGScrollEventUnit, uint32_t count, int32_t, int32_t, int32_t)
+    private val createScroll = bind(
+        "CGEventCreateScrollWheelEvent2",
+        FunctionDescriptor.of(
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
+    )
+
+    // id msgSend(id, SEL, NSEventType, NSPoint, flags, timestamp, windowNumber, context, eventNumber, clickCount, pressure).
+    // An NSPoint argument travels in the same registers as two doubles.
+    private val mouseEvent = linker.downcallHandle(
+        SymbolLookup.libraryLookup("libobjc.A.dylib", arena).find("objc_msgSend").orElseThrow(),
+        FunctionDescriptor.of(
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+            ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_DOUBLE, ValueLayout.JAVA_LONG, ValueLayout.JAVA_DOUBLE,
+            ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.JAVA_FLOAT,
+        ),
+    )
+
+    /** A left button event at [x], [y] in [view]'s window, which unlike the CGEvent ones knows that window. */
+    fun sendAt(view: MemorySegment, selector: String, type: Long, x: Double, y: Double) {
+        val window = bindings.handle("objc_msgSend_id").invokeExact(view, bindings.sel("window")) as MemorySegment
+        if (window.address() == 0L) fail("the overlay is in no window")
+        val number = bindings.handle("objc_msgSend_long").invokeExact(window, bindings.sel("windowNumber")) as Long
+        val event = mouseEvent.invokeExact(
+            bindings.cls("NSEvent"),
+            bindings.sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            type, x, y, 0L, 0.0, number, MemorySegment.NULL, 0L, 1L, 1.0f,
+        ) as MemorySegment
+        if (event.address() == 0L) fail("mouseEventWithType: returned nil")
+        val eventWindow = bindings.handle("objc_msgSend_id").invokeExact(event, bindings.sel("window")) as MemorySegment
+        if (eventWindow.address() != window.address()) fail("the event built for window $number does not name it")
+        bindings.handle("objc_msgSend_void_id").invokeExact(view, bindings.sel(selector), event) as Unit
+    }
+
+    /** One scroll event in [unit], positive up and left, sent to [view]'s `scrollWheel:`. */
+    fun scroll(
+        view: MemorySegment, unit: Int, vertical: Int = 0, horizontal: Int = 0, phase: Long = 0, momentumPhase: Long = 0,
+    ) {
+        val cgEvent = createScroll.invokeExact(MemorySegment.NULL, unit, 2, vertical, horizontal, 0) as MemorySegment
+        if (cgEvent.address() == 0L) fail("CGEventCreateScrollWheelEvent2 returned NULL")
+        if (phase != 0L) setField.invokeExact(cgEvent, CG_SCROLL_PHASE, phase) as Unit
+        if (momentumPhase != 0L) setField.invokeExact(cgEvent, CG_SCROLL_MOMENTUM_PHASE, momentumPhase) as Unit
+        val event = bindings.handle("objc_msgSend_id_id")
+            .invokeExact(bindings.cls("NSEvent"), bindings.sel("eventWithCGEvent:"), cgEvent) as MemorySegment
+        if (event.address() == 0L) fail("eventWithCGEvent: returned nil for a scroll event")
+        bindings.handle("objc_msgSend_void_id").invokeExact(view, bindings.sel("scrollWheel:"), event) as Unit
+    }
+
     fun send(view: MemorySegment, selector: String, type: Long, button: Long = 0) {
         val cgEvent = create.invokeExact(MemorySegment.NULL) as MemorySegment
         if (cgEvent.address() == 0L) fail("CGEventCreate returned NULL")
@@ -260,6 +383,19 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
         bindings.handle("objc_msgSend_void_id").invokeExact(view, bindings.sel(selector), event) as Unit
     }
 }
+
+// CGScrollEventUnit.
+private const val CG_SCROLL_PIXELS = 0
+private const val CG_SCROLL_LINES = 1
+
+// kCGScrollWheelEventScrollPhase and kCGScrollWheelEventMomentumPhase, and a value of each.
+private const val CG_SCROLL_PHASE = 99
+private const val CG_SCROLL_MOMENTUM_PHASE = 123
+private const val CG_PHASE_BEGAN = 1L
+private const val CG_MOMENTUM_CONTINUES = 2L
+
+/** `NSApplicationActivationPolicyRegular`. */
+private const val NS_APP_POLICY_REGULAR = 0L
 
 private const val NS_LEFT_MOUSE_DOWN = 1L
 private const val NS_LEFT_MOUSE_UP = 2L

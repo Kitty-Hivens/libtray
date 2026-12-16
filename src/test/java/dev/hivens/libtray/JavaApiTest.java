@@ -46,15 +46,19 @@ class JavaApiTest {
     void eventsSwitchExhaustively() {
         assertEquals("activated", describe(TrayEvent.Activated.INSTANCE));
         assertEquals("selected exit", describe(new TrayEvent.MenuItemSelected("exit")));
+        assertEquals("scrolled UP 2", describe(new TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 2)));
+        assertEquals("no host", describe(new TrayEvent.HostChanged(false)));
     }
 
-    /** Compiles only while Java sees TrayEvent as sealed with exactly these four kinds. */
+    /** Compiles only while Java sees TrayEvent as sealed with exactly these six kinds. */
     private static String describe(TrayEvent event) {
         return switch (event) {
             case TrayEvent.Activated a -> "activated";
             case TrayEvent.MiddleActivated m -> "middle";
             case TrayEvent.MenuRequested r -> "menu";
             case TrayEvent.MenuItemSelected s -> "selected " + s.getId();
+            case TrayEvent.Scrolled s -> "scrolled " + s.getDirection() + " " + s.getSteps();
+            case TrayEvent.HostChanged h -> h.getHasHost() ? "host" : "no host";
         };
     }
 

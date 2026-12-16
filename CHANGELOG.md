@@ -3,6 +3,83 @@
 All notable changes to libtray will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+`TrayEvent` has two new kinds and `Tray` a new property, see the README's
+migration section.
+
+### Added
+- `Tray.hasHost` and `TrayEvent.HostChanged`: whether there is a tray to show
+  the icon in, so an application can tell before it hides its last window
+  there. On Linux it is the watcher's `IsStatusNotifierHostRegistered`, asked
+  again whenever a host or the watcher comes or goes, and false without a
+  watcher or a session bus. On Windows it is whether the notification area has
+  taken the icon. macOS always has a place for it, so there it is true while
+  the tray is open and the event never fires.
+- `TrayEvent.Scrolled`: scrolling over the icon, as a direction and a number of
+  wheel notches. On Linux it comes from the SNI `Scroll` call, which was
+  answered and dropped before. Plasma passes Qt's 120 per notch, positive up,
+  while waybar, swaybar and the GNOME extension pass 1, positive down, and both
+  are brought to the same steps. On macOS touchpad movement is added up and its
+  momentum left out. Windows does not report the wheel to notification icons.
+
+### Changed
+- Linux: with `maxIconSize = null`, an icon is refused from 64 KiB of pixels
+  below 4096x4096 instead of from exactly that size, see below.
+
+- macOS: `setTooltip`, `setIcon` and `setMenu` return false when the change,
+  made on the main thread, failed. They logged nothing and returned true.
+
+### Fixed
+- Windows: an application started at login ahead of Explorer, or while it
+  hangs, got no tray, as `Tray.create` returned null when the shell did not
+  take the icon or did not answer within five seconds. It now
+  returns a tray whose `hasHost` is false, offers the icon again every second
+  for a minute, and on every `TaskbarCreated` after that.
+- macOS: creating a tray on the main thread of an application whose toolkit
+  pumps events itself, such as SWT or GLFW, made it a menu bar agent without a
+  Dock icon. An application that is already set up is now left as it is.
+- macOS: bytes that are no icon put the text placeholder beside the old icon
+  instead of in its place.
+- macOS: a setter called on the main thread overtook changes other threads had
+  queued before it, and the older one stayed.
+- macOS: a press on the icon released somewhere else still fired `Activated`.
+- Linux: on Plasma and GNOME, a menu item enabled by the same `setMenu` call
+  that added, removed or moved another item stayed greyed out and could not be
+  clicked. libtray sent only a layout update and left `enabled` out when true,
+  and those hosts keep what they last heard about an item. Changed items now
+  go out with every layout change, and `enabled` is always stated.
+- Linux: on Plasma, a submenu that had been opened once kept its old items
+  when `setMenu` changed them. The layout update always named the root menu,
+  and Plasma refetches only the level it names. It now names each menu whose
+  items changed.
+- Linux: the icon never appeared in qtile. Introspection declared none of the
+  item's properties, and a host that builds its proxy from it could not read
+  any. It now declares every property of the item and the menu, and `NewTitle`.
+- Linux: two sandboxed applications with the same PID in their own namespaces
+  asked for the same generated bus name, and the second got no tray. Another
+  name is now tried. One set through `linuxBusName` is still used as it is.
+- Linux: a watcher that answered the registration with an error, as one that
+  owns its name before it is ready does, was never asked again. It is now
+  retried for about 30 seconds. Registering again also no longer blocks the
+  D-Bus thread, so a watcher that hangs cannot hold up replies or `close()`.
+- Linux: with `maxIconSize = null`, an icon just small enough for the
+  `IconPixmap` property still made the bus daemon disconnect the item at the
+  first `GetAll`, whose reply holds every property in one array.
+- Linux: with `maxIconSize = null` and `subsampleOversizedIcons`, an icon too
+  large for one D-Bus array but within the decode budget, such as 4096x4096,
+  was refused while a larger one was shown. It is now subsampled as well.
+- Linux: an initial icon that does not decode left the tray without one and
+  logged nothing. It now logs a warning.
+- Linux: dbusmenu's `GetGroupProperties` without ids answers for every item,
+  `GetProperty` gives the spec's default for a property an item does not set,
+  and the menu object serves `Version`, `TextDirection`, `Status` and
+  `IconThemePath`.
+- Linux: a watcher that appeared while the tray was being created, after the
+  registration failed and before the item subscribed to `NameOwnerChanged`, was
+  missed, and the icon stayed away until the watcher restarted. The item now
+  subscribes first.
+
 ## [0.3.0]
 
 `TrayBuilder` gained a property, so a jar compiled against 0.2.0 has to be

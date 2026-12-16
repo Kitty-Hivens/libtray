@@ -51,8 +51,9 @@ import java.util.concurrent.atomic.AtomicReference
  *      `TaskbarCreated` to Kotlin-side handlers; everything else gets
  *      `DefWindowProcW`.
  *   6. `Shell_NotifyIcon` NIM_ADD registers the icon (built from the
- *      builder's PNG via [iconPixels] and [createHicon]), NIM_SETVERSION opts into the
- *      v4 mouse-message format, NIM_MODIFY carries later icon / tooltip
+ *      builder's PNG via [iconPixels] and [createHicon]), or keeps trying while
+ *      there is no shell to take it (see [putIconUp]). NIM_SETVERSION opts into
+ *      the v4 mouse-message format, NIM_MODIFY carries later icon / tooltip
  *      changes, and NIM_DELETE removes the entry on [close].
  *
  * Menu: no HMENU is held across calls. [setMenu] only stores the
@@ -91,15 +92,24 @@ internal class Win32TrayImpl private constructor(
     internal val windowHandle: MemorySegment get() = hwnd
 
     /**
-     * Signals "pump thread has either succeeded in creating the window
-     * + registering the icon, or failed and is exiting". `await`'d in
+     * Signals "pump thread has either created the window and offered the
+     * shell the icon, or failed and is exiting". `await`'d in
      * [Companion.create] so the public `Tray.create` doesn't return a
      * Tray that's still mid-init.
      */
     private val readyLatch = CountDownLatch(1)
 
-    /** Set true by the pump thread after a successful NIM_ADD. */
-    @Volatile private var creationSucceeded: Boolean = false
+    /** Set true by the pump thread once the window is up, before the shell is offered the icon. */
+    @Volatile private var windowUp: Boolean = false
+
+    /** Set when create() returns this tray. Nobody can listen for events before that. */
+    @Volatile private var handedOut: Boolean = false
+
+    /** Whether the shell has taken the icon. Written by the pump thread. */
+    @Volatile private var iconShown: Boolean = false
+
+    /** Attempts left before [putIconUp] only waits for TaskbarCreated. Pump thread only. */
+    private var retriesLeft: Int = ICON_RETRIES
 
     /** Whether NIM_SETVERSION took, which decides how a right click arrives. Pump thread only. */
     private var version4: Boolean = false
@@ -172,10 +182,15 @@ internal class Win32TrayImpl private constructor(
 
     override val isOpen: Boolean get() = open.get()
 
+    override val hasHost: Boolean get() = open.get() && iconShown
+
     override fun setTooltip(text: String): Boolean = synchronized(shellLock) {
         if (!open.get()) return false
         tooltip = text
         writeWideStringField(notifyIconData, "szTip", 128, text)
+        // The struct now holds it for putIconUp, and a shell that is not
+        // answering would only block this thread.
+        if (!iconShown) return false
         notifyIconDataFlags(Win32Bindings.NIF_MESSAGE or Win32Bindings.NIF_ICON or Win32Bindings.NIF_TIP or Win32Bindings.NIF_SHOWTIP)
         shellNotifyIcon(Win32Bindings.NIM_MODIFY)
     }
@@ -208,7 +223,7 @@ internal class Win32TrayImpl private constructor(
                 newIcon,
             )
             notifyIconDataFlags(Win32Bindings.NIF_MESSAGE or Win32Bindings.NIF_ICON or Win32Bindings.NIF_TIP or Win32Bindings.NIF_SHOWTIP)
-            val ok = shellNotifyIcon(Win32Bindings.NIM_MODIFY)
+            val ok = iconShown && shellNotifyIcon(Win32Bindings.NIM_MODIFY)
             prev?.let(::destroyIcon)
             ok
         }
@@ -306,6 +321,7 @@ internal class Win32TrayImpl private constructor(
 
     /** Callers hold [shellLock], which guards the struct and [shellCallState]. */
     private fun shellNotifyIcon(message: Int): Boolean {
+        if (shellHook?.invoke() == false) return false
         return runCatching {
             (bindings.handle("Shell_NotifyIconW").invokeExact(shellCallState, message, notifyIconData) as Int) != 0
         }.getOrElse { t ->
@@ -452,6 +468,7 @@ internal class Win32TrayImpl private constructor(
             return
         }
         hwnd = createdHwnd
+        windowUp = true
         HWND_INSTANCES[createdHwnd.address()] = this
         log.info("Win32 tray window up: hwnd=0x{}", createdHwnd.address().toString(16))
         allowTaskbarCreated(createdHwnd)
@@ -461,8 +478,8 @@ internal class Win32TrayImpl private constructor(
         // Under the lock and only while open. Once a create() that gave up on a
         // slow startup has called close(), an icon added here would outlive the
         // tray close() just tore down, whichever of the two got the lock first.
-        val nimAddOk: Boolean? = synchronized(shellLock) {
-            if (!open.get()) return@synchronized null
+        val stillOpen = synchronized(shellLock) {
+            if (!open.get()) return@synchronized false
             val initialIcon = initialPixels?.let(::createHicon)
             if (initialIcon == null) {
                 log.warn("The initial icon could not be created, the tray entry will register without one")
@@ -470,24 +487,10 @@ internal class Win32TrayImpl private constructor(
                 iconHandle.set(initialIcon)
             }
             initNotifyIconData(initialIcon)
-            val added = shellNotifyIcon(Win32Bindings.NIM_ADD)
-            if (!added) {
-                // Not a reason to stop the pump: the caller sees
-                // creationSucceeded=false from Companion.create and decides
-                // how to degrade.
-                log.warn("Shell_NotifyIcon NIM_ADD failed (GetLastError={})", Win32Bindings.lastError(shellCallState))
-            } else {
-                log.info("Shell_NotifyIcon NIM_ADD succeeded (uID={})", Win32Bindings.TRAY_ICON_UID)
-            }
-            // NIM_SETVERSION must come AFTER NIM_ADD per MSDN. It switches
-            // the icon entry to NOTIFYICON_VERSION_4 mouse-message format.
-            version4 = shellNotifyIcon(Win32Bindings.NIM_SETVERSION)
-            if (!version4) {
-                log.info("Shell_NotifyIcon NIM_SETVERSION failed, legacy mouse messages will be used")
-            }
-            added
+            putIconUp()
+            true
         }
-        if (nimAddOk == null) {
+        if (!stillOpen) {
             // close() may have run before the window existed and posted nothing
             // that would end this thread, so take the window down here. Anything
             // it did post goes away with the window.
@@ -497,7 +500,6 @@ internal class Win32TrayImpl private constructor(
             return
         }
 
-        creationSucceeded = nimAddOk
         readyLatch.countDown()
 
         // ── Phase 2: drain message queue until WM_QUIT ────────────────────
@@ -589,22 +591,42 @@ internal class Win32TrayImpl private constructor(
     }
 
     /**
-     * Add the icon again after Explorer restarted, with the icon, tooltip and
-     * callback the struct already holds. The new shell knows nothing of the
-     * old entry, so it needs NIM_ADD and NIM_SETVERSION as at creation.
+     * Offer the shell the icon, with the pixels, tooltip and callback the
+     * struct holds. Runs at creation, and again when Explorer announces a new
+     * taskbar, which knows nothing of the old entry.
+     *
+     * An application started at login can be ahead of Explorer, or find it too
+     * busy to answer, and a TaskbarCreated it was not there for does not come
+     * again. So a refusal is followed by another attempt a second later, for
+     * [ICON_RETRIES] of them. After that only TaskbarCreated brings one.
+     * Pump thread only, since the timer belongs to the window.
      */
-    private fun addAgainAfterTaskbarRestart(): Unit = synchronized(shellLock) {
+    private fun putIconUp(): Unit = synchronized(shellLock) {
         if (!open.get()) return
         notifyIconDataFlags(Win32Bindings.NIF_MESSAGE or Win32Bindings.NIF_ICON or Win32Bindings.NIF_TIP or Win32Bindings.NIF_SHOWTIP)
         val added = shellNotifyIcon(Win32Bindings.NIM_ADD)
-        version4 = shellNotifyIcon(Win32Bindings.NIM_SETVERSION)
-        // Windows also sends TaskbarCreated when the display DPI changes,
-        // with the icon still in place, and then NIM_ADD fails harmlessly.
-        if (added) {
-            log.info("Taskbar was recreated, icon added again")
+        val addError = if (added) 0 else Win32Bindings.lastError(shellCallState)
+        // Windows also sends TaskbarCreated when the display DPI changes, with
+        // the icon still in place. NIM_ADD fails then and NIM_MODIFY does not.
+        // Not after a timeout: a shell that hangs would hold the lock twice as
+        // long, and the retry finds an icon it took after all.
+        val shown = added || (addError != Win32Bindings.ERROR_TIMEOUT && shellNotifyIcon(Win32Bindings.NIM_MODIFY))
+        if (shown) {
+            // NIM_SETVERSION must come AFTER NIM_ADD per MSDN. It switches
+            // the icon entry to NOTIFYICON_VERSION_4 mouse-message format.
+            version4 = shellNotifyIcon(Win32Bindings.NIM_SETVERSION)
+            log.info("The notification area has the icon (added={}, version 4={})", added, version4)
+        } else if (retriesLeft > 0) {
+            if (retriesLeft == ICON_RETRIES) log.warn("The shell did not take the icon (GetLastError={}), trying again", addError)
+            retriesLeft--
+            val timer = bindings.handle("SetTimer").invokeExact(hwnd, RETRY_TIMER, ICON_RETRY_MS, MemorySegment.NULL) as Long
+            if (timer == 0L) log.warn("SetTimer failed, the icon waits for the next TaskbarCreated")
         } else {
-            log.debug("NIM_ADD after TaskbarCreated failed (GetLastError={})", Win32Bindings.lastError(shellCallState))
+            log.warn("The shell still does not take the icon (GetLastError={}), waiting for a new taskbar", addError)
         }
+        if (iconShown == shown) return
+        iconShown = shown
+        if (handedOut) fire(TrayEvent.HostChanged(shown))
     }
 
     // ── WndProc dispatch (called from the upcall stub) ───────────────────
@@ -616,7 +638,8 @@ internal class Win32TrayImpl private constructor(
         // Compared before anything else, and only when registered: an
         // unregistered id of 0 would match WM_NULL.
         taskbarCreated != 0 && uMsg == taskbarCreated -> {
-            addAgainAfterTaskbarRestart()
+            retriesLeft = ICON_RETRIES
+            putIconUp()
             0L
         }
         else -> handleFixedMessage(uMsg, wParam, lParam)
@@ -652,6 +675,15 @@ internal class Win32TrayImpl private constructor(
                     val pos = messagePos()
                     showContextMenu(lowWordSigned(pos), highWordSigned(pos))
                 }
+            }
+            0L
+        }
+
+        Win32Bindings.WM_TIMER -> {
+            if (wParam == RETRY_TIMER) {
+                // It would fire again every second otherwise. putIconUp sets it anew if needed.
+                bindings.handle("KillTimer").invokeExact(hwnd, RETRY_TIMER) as Int
+                putIconUp()
             }
             0L
         }
@@ -814,6 +846,14 @@ internal class Win32TrayImpl private constructor(
         private val log = LoggerFactory.getLogger("libtray.Win32Tray")
         private val classCounter = AtomicInteger(0)
 
+        /** Id of the timer behind [putIconUp]'s retries. The window has no other. */
+        private const val RETRY_TIMER: Long = 1
+        private const val ICON_RETRY_MS: Int = 1_000
+        private const val ICON_RETRIES: Int = 60
+
+        /** For tests: runs before each Shell_NotifyIcon call. It can block as a hung shell does, or return false to refuse. */
+        @Volatile internal var shellHook: (() -> Boolean)? = null
+
         /** How long close() waits for the pump thread before leaving its resources allocated. */
         private const val PUMP_JOIN_TIMEOUT_MS: Long = 2_000
 
@@ -968,20 +1008,20 @@ internal class Win32TrayImpl private constructor(
             val instance = Win32TrayImpl(bindings, classNameSeg, hInstance, builder)
             onConstructed()
             // Wait for the pump thread to finish window creation and
-            // NIM_ADD before handing the Tray back to the caller. 5s
+            // offer the icon before handing the Tray back to the caller. 5s
             // is generous, since these calls return synchronously from the
             // shell and complete in the millisecond range when they
             // succeed at all.
-            if (!instance.readyLatch.awaitPastInterrupt(READY_TIMEOUT_MS)) {
-                log.warn("Win32 tray pump thread did not signal ready within 5s; tearing down")
+            val ready = instance.readyLatch.awaitPastInterrupt(READY_TIMEOUT_MS)
+            if (!instance.windowUp) {
+                log.warn("The Win32 tray window did not come up (timed out={})", !ready)
                 instance.close()
                 return null
             }
-            if (!instance.creationSucceeded) {
-                log.warn("Win32 tray creation reported failure on pump thread")
-                instance.close()
-                return null
-            }
+            // Shell_NotifyIcon waits several seconds for a shell that hangs, as
+            // Explorer can at login. The pump thread goes on offering the icon.
+            if (!ready) log.warn("The shell has not answered within {} ms, the icon follows once it does", READY_TIMEOUT_MS)
+            instance.handedOut = true
             return instance
         }
 
