@@ -133,6 +133,24 @@ class SniHostTest {
     }
 
     @Test
+    fun `with subsampling on, an icon past the D-Bus limit is shown smaller instead of refused`() {
+        val name = "org.libtray.HostTest.SubsampledIcon"
+        val tray = Tray.create(
+            TrayBuilder(
+                title = "subsampled icon", iconBytes = solidPng(32), maxIconSize = null,
+                linuxBusName = name, subsampleOversizedIcons = true,
+            ),
+        ) ?: error("Tray.create returned null on the private bus")
+        trays += tray
+
+        // Within the decode budget, but too large for one D-Bus array.
+        tray.setIcon(solidPng(4096)) shouldBe true
+        host.firstIconPixmapSize(name) shouldBe (2048 to 2048)
+        tray.setIcon(solidPngOf(4096, 4091)) shouldBe true
+        host.firstIconPixmapSize(name) shouldBe (4096 to 4091)
+    }
+
+    @Test
     fun `a layout reply never pairs one menu with another menu's revision`() {
         val name = "org.libtray.HostTest.LayoutRevision"
         val tray = open(name)

@@ -120,7 +120,7 @@ internal class SniTrayImpl internal constructor(
 
     @Volatile private var iconPixmap: List<Pixmap> =
         IconScaling.fit(initial.iconBytes, maxIconSize, log, subsampleOversized)?.let(::pngToPixmaps).orEmpty().ifEmpty {
-            log.warn("Could not decode the initial tray icon ({} bytes), the tray has none", initial.iconBytes.size)
+            log.warn("The initial tray icon ({} bytes) could not be used, the tray has none", initial.iconBytes.size)
             emptyList()
         }
     @Volatile private var tooltip: String = initial.tooltip ?: ""
@@ -1082,6 +1082,7 @@ internal class SniTrayImpl internal constructor(
         when (value) {
             is DBusMenuLayout.PropertyValue.Str  -> appendVariantString(call, entry, value.value)
             is DBusMenuLayout.PropertyValue.Bool -> appendVariantBoolean(call, entry, value.value)
+            is DBusMenuLayout.PropertyValue.Int32 -> appendVariantInt(call, entry, value.value)
         }
         closeContainer(parent, entry)
     }
@@ -1146,6 +1147,7 @@ internal class SniTrayImpl internal constructor(
             when (value) {
                 is DBusMenuLayout.PropertyValue.Str  -> appendVariantString(call, replyIter, value.value)
                 is DBusMenuLayout.PropertyValue.Bool -> appendVariantBoolean(call, replyIter, value.value)
+                is DBusMenuLayout.PropertyValue.Int32 -> appendVariantInt(call, replyIter, value.value)
                 null                                  -> appendVariantString(call, replyIter, "")
             }
             sendAndUnref(reply)
@@ -1511,7 +1513,7 @@ internal class SniTrayImpl internal constructor(
      */
     private fun pngToPixmaps(bytes: ByteArray): List<Pixmap> {
         return runCatching {
-            val img = IconScaling.decode(bytes, subsampleOversized, log) ?: return emptyList()
+            val img = IconScaling.decode(bytes, subsampleOversized, log, IconScaling.MAX_SUBSAMPLED_PIXELS) ?: return emptyList()
             val w = img.width
             val h = img.height
             // Past the D-Bus array limit, libdbus either aborts the process

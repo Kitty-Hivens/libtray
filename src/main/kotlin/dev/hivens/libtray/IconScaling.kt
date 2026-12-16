@@ -123,30 +123,36 @@ internal object IconScaling {
      * The size comes from the header first, before the reader allocates a
      * raster for it: a PNG of a few dozen bytes can declare 8000 x 8000 and
      * cost a quarter of a gigabyte. With [subsampleOversized] such an icon
-     * is read at every n-th pixel and row instead, small enough to fit.
+     * is read at every n-th pixel and row instead, small enough to fit, and
+     * that starts at [subsampleAbove] pixels for a caller with a lower limit.
      *
      * Reads through a memory cache: `ImageIO.read(InputStream)` backs its
      * stream with a temporary file, one per call by default, which an
      * animated icon would create on every frame and a read-only temp
      * directory would fail on.
      */
-    internal fun decode(bytes: ByteArray, subsampleOversized: Boolean = false, log: Logger? = null): BufferedImage? =
+    internal fun decode(
+        bytes: ByteArray,
+        subsampleOversized: Boolean = false,
+        log: Logger? = null,
+        subsampleAbove: Long = MAX_DECODED_PIXELS,
+    ): BufferedImage? =
         withReader(bytes) { reader ->
             val width = reader.getWidth(0)
             val height = reader.getHeight(0)
             val param = reader.defaultReadParam
             val pixels = width.toLong() * height
-            if (pixels > MAX_DECODED_PIXELS) {
-                if (!subsampleOversized) {
-                    refuse(width, height, log)
-                    return@withReader null
-                }
+            if (pixels > MAX_DECODED_PIXELS && !subsampleOversized) {
+                refuse(width, height, log)
+                return@withReader null
+            }
+            if (subsampleOversized && pixels > subsampleAbove) {
                 val (stepX, stepY) = subsamplingSteps(width, height)
                 param.setSourceSubsampling(stepX, stepY, 0, 0)
                 log?.warn(
                     "Tray icon is {}x{}, past the {} pixel budget. Decoding every {}th column and {}th row, as " +
                         "TrayBuilder.subsampleOversizedIcons asks, so detail is lost. Pass a smaller icon.",
-                    width, height, MAX_DECODED_PIXELS, stepX, stepY,
+                    width, height, subsampleAbove, stepX, stepY,
                 )
             }
             reader.read(0, param)
@@ -184,7 +190,7 @@ internal object IconScaling {
      * so the result also fits a single D-Bus array on Linux, which the pixels
      * share with the item's other properties.
      */
-    private const val MAX_SUBSAMPLED_PIXELS: Long = MAX_DECODED_PIXELS - 64 * 1024 / 4
+    const val MAX_SUBSAMPLED_PIXELS: Long = MAX_DECODED_PIXELS - 64 * 1024 / 4
 
     /**
      * The column and row steps that bring a [width] x [height] image under

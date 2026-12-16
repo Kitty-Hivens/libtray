@@ -189,6 +189,7 @@ internal class DBusMenuLayout(menu: TrayMenu?, ids: AtomicInteger = AtomicIntege
     internal sealed interface PropertyValue {
         data class Str(val value: String) : PropertyValue
         data class Bool(val value: Boolean) : PropertyValue
+        data class Int32(val value: Int) : PropertyValue
     }
 
     internal companion object {
@@ -208,6 +209,7 @@ internal class DBusMenuLayout(menu: TrayMenu?, ids: AtomicInteger = AtomicIntege
             "visible" to PropertyValue.Bool(true),
             "icon-name" to PropertyValue.Str(""),
             "toggle-type" to PropertyValue.Str(""),
+            "toggle-state" to PropertyValue.Int32(-1),
             "children-display" to PropertyValue.Str(""),
             "disposition" to PropertyValue.Str("normal"),
         )

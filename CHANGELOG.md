@@ -65,6 +65,9 @@ migration section.
 - Linux: with `maxIconSize = null`, an icon just small enough for the
   `IconPixmap` property still made the bus daemon disconnect the item at the
   first `GetAll`, whose reply holds every property in one array.
+- Linux: with `maxIconSize = null` and `subsampleOversizedIcons`, an icon too
+  large for one D-Bus array but within the decode budget, such as 4096x4096,
+  was refused while a larger one was shown. It is now subsampled as well.
 - Linux: an initial icon that does not decode left the tray without one and
   logged nothing. It now logs a warning.
 - Linux: dbusmenu's `GetGroupProperties` without ids answers for every item,
