@@ -68,7 +68,7 @@ Available on Maven Central:
 
 ```kotlin
 dependencies {
-    implementation("dev.hivens:libtray:0.3.0")
+    implementation("dev.hivens:libtray:0.4.0")
 }
 ```
 
@@ -216,11 +216,24 @@ null). Single-instance apps can use a fixed name as shown.
 
 `TrayEvent` gained `Scrolled` and `HostChanged`. A Kotlin `when` or a Java
 `switch` that lists every event without an `else` or `default` stops
-compiling until it handles them. `Tray` gained `hasHost`, which a class
-implementing `Tray`, such as a test double, has to provide.
+compiling until it handles them. In a jar built against 0.3.0, such a `switch`,
+or a `when` used as an expression, throws when one of them arrives. libtray
+logs that and goes on, but recompile to handle them. `Tray` gained `hasHost`,
+which a class implementing `Tray`, such as a test double, has to provide.
 
-On Windows, `Tray.create` returns a tray when Explorer is not up yet, where it
-used to return null. Its `hasHost` is false until the icon is shown.
+The library is compiled with Kotlin 2.5, so Kotlin callers need Kotlin 2.4 or
+later. Java callers are unaffected.
+
+Behaviour that changed under existing calls:
+
+- On Windows, `Tray.create` returns a tray when Explorer is not up yet or does
+  not answer, where it used to return null. Its `hasHost` is false until the
+  icon is shown, and until then `setTooltip` and `setIcon` return false but keep
+  the change. Code that only checks for null should look at `hasHost` as well.
+- On Linux with `maxIconSize = null`, an icon just below 4096x4096 pixels is
+  refused, unless `subsampleOversizedIcons` is set.
+- On macOS, a setter called on the main thread returns false when the change
+  failed, instead of true.
 
 ### From 0.2.0
 
