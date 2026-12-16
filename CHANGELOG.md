@@ -31,8 +31,9 @@ migration section.
   made on the main thread, failed. They logged nothing and returned true.
 
 ### Fixed
-- Windows: an application started at login ahead of Explorer got no tray, as
-  `Tray.create` returned null when the shell did not take the icon. It now
+- Windows: an application started at login ahead of Explorer, or while it
+  hangs, got no tray, as `Tray.create` returned null when the shell did not
+  take the icon or did not answer within five seconds. It now
   returns a tray whose `hasHost` is false, offers the icon again every second
   for a minute, and on every `TaskbarCreated` after that.
 - macOS: creating a tray on the main thread of an application whose toolkit

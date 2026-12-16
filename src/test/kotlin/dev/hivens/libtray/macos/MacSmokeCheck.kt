@@ -89,6 +89,9 @@ fun main() {
     val msgSend = bindings.handle("objc_msgSend_id")
     val leftover = msgSend.invokeExact(tray.statusButtonHandle, bindings.sel("image")) as MemorySegment
     if (leftover.address() != 0L) fail("bytes that are no icon left the old image beside the placeholder")
+    val title = msgSend.invokeExact(tray.statusButtonHandle, bindings.sel("title")) as MemorySegment
+    val titleText = (msgSend.invokeExact(title, bindings.sel("UTF8String")) as MemorySegment).reinterpret(Long.MAX_VALUE).getString(0)
+    if (titleText.isEmpty()) fail("bytes that are no icon left neither an image nor the placeholder")
     check(tray.setIcon(solidPng(22))) { "setIcon after bytes that are no icon" }
     if (shownIconWidth(bindings, tray.statusButtonHandle) != 22L) fail("the icon did not come back after the placeholder")
     step("bytes that are no icon show the placeholder alone")
@@ -187,12 +190,25 @@ fun main() {
     expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.DOWN, 1), "wheel down")
     clicks.scroll(overlay, CG_SCROLL_LINES, horizontal = 1)
     expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.LEFT, 1), "wheel left")
+    clicks.scroll(overlay, CG_SCROLL_LINES, horizontal = -1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.RIGHT, 1), "wheel right")
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = 7)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "an accelerated wheel notch")
     // 30 points are short of a step, 60 complete one.
     clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
     clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
     expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "touchpad up")
     val extraScroll = events.poll(200, TimeUnit.MILLISECONDS)
     if (extraScroll != null) fail("60 points of touchpad movement also fired $extraScroll")
+    // 20 points are left over. A new gesture drops them, so its 30 are no step
+    // yet, and neither are momentum or the smaller axis counted.
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30, phase = CG_PHASE_BEGAN)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 80, momentumPhase = CG_MOMENTUM_CONTINUES)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 1, horizontal = 2)
+    val tooEarly = events.poll(200, TimeUnit.MILLISECONDS)
+    if (tooEarly != null) fail("a new gesture short of a step, or momentum, fired $tooEarly")
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 10)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "a gesture that completes its step")
     if (!tray.hasHost) fail("hasHost is false on an open macOS tray")
 
     // Button actions this soon after overlay activity are dropped on purpose.
@@ -340,9 +356,13 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
     }
 
     /** One scroll event in [unit], positive up and left, sent to [view]'s `scrollWheel:`. */
-    fun scroll(view: MemorySegment, unit: Int, vertical: Int = 0, horizontal: Int = 0) {
+    fun scroll(
+        view: MemorySegment, unit: Int, vertical: Int = 0, horizontal: Int = 0, phase: Long = 0, momentumPhase: Long = 0,
+    ) {
         val cgEvent = createScroll.invokeExact(MemorySegment.NULL, unit, 2, vertical, horizontal, 0) as MemorySegment
         if (cgEvent.address() == 0L) fail("CGEventCreateScrollWheelEvent2 returned NULL")
+        if (phase != 0L) setField.invokeExact(cgEvent, CG_SCROLL_PHASE, phase) as Unit
+        if (momentumPhase != 0L) setField.invokeExact(cgEvent, CG_SCROLL_MOMENTUM_PHASE, momentumPhase) as Unit
         val event = bindings.handle("objc_msgSend_id_id")
             .invokeExact(bindings.cls("NSEvent"), bindings.sel("eventWithCGEvent:"), cgEvent) as MemorySegment
         if (event.address() == 0L) fail("eventWithCGEvent: returned nil for a scroll event")
@@ -367,6 +387,12 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
 // CGScrollEventUnit.
 private const val CG_SCROLL_PIXELS = 0
 private const val CG_SCROLL_LINES = 1
+
+// kCGScrollWheelEventScrollPhase and kCGScrollWheelEventMomentumPhase, and a value of each.
+private const val CG_SCROLL_PHASE = 99
+private const val CG_SCROLL_MOMENTUM_PHASE = 123
+private const val CG_PHASE_BEGAN = 1L
+private const val CG_MOMENTUM_CONTINUES = 2L
 
 /** `NSApplicationActivationPolicyRegular`. */
 private const val NS_APP_POLICY_REGULAR = 0L

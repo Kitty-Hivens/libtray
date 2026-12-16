@@ -302,6 +302,9 @@ internal class Win32Bindings private constructor(
          */
         const val TRAY_ICON_UID: Int = 1
 
+        /** `ERROR_TIMEOUT` from winerror.h, left by a Shell_NotifyIcon the shell did not answer in time. */
+        const val ERROR_TIMEOUT: Int = 1460
+
         /** Custom message id Shell_NotifyIcon dispatches to our WndProc. */
         const val WM_TRAY_CALLBACK: Int = WM_USER + 1
 

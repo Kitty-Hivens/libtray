@@ -48,8 +48,8 @@ public interface Tray : AutoCloseable {
      * does not promise that the icon is in sight, as a host may keep it in an
      * overflow list. A watcher that answers without saying counts as having a
      * host. On Windows it is whether the notification area took the icon,
-     * which it does not before Explorer is up at login. Until then the setters
-     * return false, but what they set is shown once it is. An Explorer that
+     * which it does not before Explorer is up at login. Until then [setTooltip]
+     * and [setIcon] return false, but what they set is shown once it is. An Explorer that
      * crashes is only noticed when it comes back. On macOS it is true for as
      * long as the tray is open.
      *

@@ -114,11 +114,11 @@ class Win32TrayTest {
 
     @Test
     fun `a tray created before the shell is up shows its icon once it is`() {
-        Win32TrayImpl.refuseShellCalls = true
+        Win32TrayImpl.shellHook = { false }
         val tray = try {
             open()
         } catch (t: Throwable) {
-            Win32TrayImpl.refuseShellCalls = false
+            Win32TrayImpl.shellHook = null
             throw t
         }
         val events = LinkedBlockingQueue<TrayEvent>()
@@ -130,15 +130,43 @@ class Win32TrayTest {
             // Still refused at the first retry, so the second one has to come too.
             events.poll(1_500, TimeUnit.MILLISECONDS) shouldBe null
 
-            Win32TrayImpl.refuseShellCalls = false
+            Win32TrayImpl.shellHook = null
             events.poll(3, TimeUnit.SECONDS) shouldBe TrayEvent.HostChanged(true)
             tray.hasHost shouldBe true
             tray.setTooltip("in time") shouldBe true
         } finally {
-            Win32TrayImpl.refuseShellCalls = false
+            Win32TrayImpl.shellHook = null
             tray.close()
         }
         tray.hasHost shouldBe false
+    }
+
+    @Test
+    fun `a shell that hangs while the tray is created does not cost the tray`() {
+        // Shell_NotifyIcon blocks for seconds on an Explorer that does not
+        // answer, longer than create() waits.
+        val answers = CountDownLatch(1)
+        Win32TrayImpl.shellHook = { answers.await(); true }
+        try {
+            val tray = open()
+            val events = LinkedBlockingQueue<TrayEvent>()
+            tray.onEvent { events.add(it) }
+            try {
+                tray.isOpen shouldBe true
+                tray.hasHost shouldBe false
+
+                answers.countDown()
+                events.poll(3, TimeUnit.SECONDS) shouldBe TrayEvent.HostChanged(true)
+                tray.hasHost shouldBe true
+                tray.setTooltip("answered") shouldBe true
+            } finally {
+                answers.countDown()
+                tray.close()
+            }
+        } finally {
+            answers.countDown()
+            Win32TrayImpl.shellHook = null
+        }
     }
 
     @Test

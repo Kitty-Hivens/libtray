@@ -27,7 +27,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.roundToInt
+import kotlin.math.abs
+import kotlin.math.sign
 
 /**
  * macOS tray backend on top of `NSStatusBar` / `NSStatusItem` via the
@@ -750,8 +751,10 @@ internal class AppKitTrayImpl private constructor(
     /**
      * A touchpad or Magic Mouse reports points and goes on after the fingers
      * lift, which is left out: momentum would carry a volume control far past
-     * where the user stopped. A wheel reports lines, scaled by acceleration
-     * and below one for a slow notch, so each of its events is at least a step.
+     * where the user stopped. Only the axis with the larger movement counts,
+     * as fingers drift sideways. A wheel reports lines, which acceleration
+     * turns into anything from a tenth to dozens per notch, so each of its
+     * events is one step.
      */
     private fun handleScroll(event: MemorySegment) {
         if (msgSendLong(event, "momentumPhase") != 0L) return
@@ -760,17 +763,16 @@ internal class AppKitTrayImpl private constructor(
             horizontalScroll.reset()
         }
         val precise = (msgSendLong(event, "hasPreciseScrollingDeltas") and 0xffL) != 0L
-        for (horizontal in listOf(false, true)) {
-            val delta = bindings.handle("objc_msgSend_double")
-                .invokeExact(event, bindings.sel(if (horizontal) "scrollingDeltaX" else "scrollingDeltaY")) as Double
-            if (delta == 0.0) continue
-            val steps = when {
-                precise   -> (if (horizontal) horizontalScroll else verticalScroll).add(delta)
-                delta > 0 -> delta.roundToInt().coerceAtLeast(1)
-                else      -> delta.roundToInt().coerceAtMost(-1)
-            }
-            if (steps != 0) fire(scrolled(steps, horizontal))
+        val msgSendDouble = bindings.handle("objc_msgSend_double")
+        val x = msgSendDouble.invokeExact(event, bindings.sel("scrollingDeltaX")) as Double
+        val y = msgSendDouble.invokeExact(event, bindings.sel("scrollingDeltaY")) as Double
+        val horizontal = abs(x) > abs(y)
+        val delta = if (horizontal) x else y
+        val steps = when {
+            precise -> (if (horizontal) horizontalScroll else verticalScroll).add(delta)
+            else    -> sign(delta).toInt()
         }
+        if (steps != 0) fire(scrolled(steps, horizontal))
     }
 
     /**
