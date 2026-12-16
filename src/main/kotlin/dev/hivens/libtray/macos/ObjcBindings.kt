@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * **Architecture note.** ARM64 (Apple Silicon) unified `objc_msgSend` for
  * all return types; x86_64 (Intel) splits into `objc_msgSend_stret` for
- * struct returns and `objc_msgSend_fpret` for float/double returns. Our
+ * struct returns and `objc_msgSend_fpret` for `long double` returns. Our
  * call sites avoid struct-returning Cocoa methods (NSRect/NSPoint
  * accessors), so plain `objc_msgSend` covers both archs. If a Cocoa
  * method we add later returns a struct (e.g. `frame`), introduce a
@@ -258,6 +258,12 @@ internal class ObjcBindings private constructor(
             // long msgSend(id, SEL) — tag getter (NSInteger = long)
             Triple("objc_msgSend_long",      "objc_msgSend",
                 FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                    ValueLayout.ADDRESS, ValueLayout.ADDRESS)),
+
+            // double msgSend(id, SEL), for scrollingDeltaY (CGFloat). Plain
+            // objc_msgSend on x86_64 too: _fpret is for long double there.
+            Triple("objc_msgSend_double",    "objc_msgSend",
+                FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE,
                     ValueLayout.ADDRESS, ValueLayout.ADDRESS)),
 
             // dispatch_async_f(queue, context, work) -- block-free GCD enqueue

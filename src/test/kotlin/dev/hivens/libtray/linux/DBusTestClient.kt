@@ -372,8 +372,12 @@ internal class DBusTestClient : AutoCloseable {
      * A minimal StatusNotifierWatcher under [name]: owns it and records every
      * `RegisterStatusNotifierItem` argument in [registrations]. Close it to
      * drop the name, which a tray item sees as the watcher going away.
+     *
+     * [hosts] is how many tray hosts it claims to have. Null stands for a
+     * watcher without the property, which answers the query with an error.
      */
-    class Watcher(private val name: String = WATCHER_NAME) : AutoCloseable {
+    class Watcher(private val name: String = WATCHER_NAME, @Volatile private var hosts: Int? = 1) : AutoCloseable {
+        private val signals = LinkedBlockingQueue<String>()
         val registrations = LinkedBlockingQueue<String>()
         private val client = DBusTestClient()
         private val running = AtomicBoolean(true)
@@ -390,9 +394,54 @@ internal class DBusTestClient : AutoCloseable {
             loop = thread(name = "test-sni-watcher", isDaemon = true) { serve() }
         }
 
+        fun addHost() {
+            hosts = (hosts ?: 0) + 1
+            signals.add("StatusNotifierHostRegistered")
+        }
+
+        fun removeHost() {
+            hosts = checkNotNull(hosts) - 1
+            signals.add("StatusNotifierHostUnregistered")
+        }
+
+        /** Announce a host without having one. */
+        fun announceHostOnly() {
+            signals.add("StatusNotifierHostRegistered")
+        }
+
+        private fun emit(member: String) = Arena.ofConfined().use { arena ->
+            val b = client.bindings
+            val msg = b.handle("dbus_message_new_signal").invokeExact(
+                arena.allocateUtf8("/StatusNotifierWatcher"), arena.allocateUtf8(name), arena.allocateUtf8(member),
+            ) as MemorySegment
+            b.handle("dbus_connection_send").invokeExact(client.connection, msg, arena.allocate(ValueLayout.JAVA_INT)) as Int
+            b.handle("dbus_message_unref").invokeExact(msg) as Unit
+        }
+
+        /** The reply to `Properties.Get` of IsStatusNotifierHostRegistered. */
+        private fun hostReply(call: MemorySegment, arena: Arena): MemorySegment {
+            val b = client.bindings
+            val count = hosts ?: return b.handle("dbus_message_new_error").invokeExact(
+                call, arena.allocateUtf8("org.freedesktop.DBus.Error.UnknownProperty"), arena.allocateUtf8("no such property"),
+            ) as MemorySegment
+            val reply = b.handle("dbus_message_new_method_return").invokeExact(call) as MemorySegment
+            val iter = arena.allocate(b.messageIterLayout)
+            b.handle("dbus_message_iter_init_append").invokeExact(reply, iter) as Unit
+            val variant = arena.allocate(b.messageIterLayout)
+            b.handle("dbus_message_iter_open_container").invokeExact(
+                iter, DBusBindings.DBUS_TYPE_VARIANT.toInt(), arena.allocateUtf8("b"), variant,
+            ) as Int
+            b.handle("dbus_message_iter_append_basic").invokeExact(
+                variant, DBusBindings.DBUS_TYPE_BOOLEAN.toInt(), client.int(arena, if (count > 0) 1 else 0),
+            ) as Int
+            b.handle("dbus_message_iter_close_container").invokeExact(iter, variant) as Int
+            return reply
+        }
+
         private fun serve() {
             val b = client.bindings
             while (running.get()) {
+                while (true) emit(signals.poll() ?: break)
                 b.handle("dbus_connection_read_write").invokeExact(client.connection, 50) as Int
                 while (true) {
                     val msg = b.handle("dbus_connection_pop_message").invokeExact(client.connection) as MemorySegment
@@ -416,7 +465,11 @@ internal class DBusTestClient : AutoCloseable {
                 if (member == "RegisterStatusNotifierItem") {
                     registrations.add(client.readString(client.firstArg(msg, arena), arena))
                 }
-                val reply = b.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment
+                val reply = if (member == "Get") {
+                    hostReply(msg, arena)
+                } else {
+                    b.handle("dbus_message_new_method_return").invokeExact(msg) as MemorySegment
+                }
                 b.handle("dbus_connection_send").invokeExact(
                     client.connection, reply, arena.allocate(ValueLayout.JAVA_INT),
                 ) as Int

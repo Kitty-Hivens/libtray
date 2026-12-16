@@ -39,6 +39,22 @@ public interface Tray : AutoCloseable {
     public val isOpen: Boolean
 
     /**
+     * Whether there is a tray to show the icon in. Check it before hiding the
+     * last window to the tray: while it is false, nobody draws the icon and
+     * the user has no way back.
+     *
+     * On Linux this is what the StatusNotifierWatcher says about registered
+     * tray hosts, and false while there is no watcher or no session bus. It
+     * does not promise that the icon is in sight, as a host may keep it in an
+     * overflow list. A watcher that answers without saying counts as having a
+     * host. On Windows and macOS it is true for as long as the tray is open.
+     *
+     * [TrayEvent.HostChanged] reports changes. Subscribe first and read this
+     * afterwards, so a change in between is not missed.
+     */
+    public val hasHost: Boolean
+
+    /**
      * Replace the tooltip shown when the user hovers over the icon. An empty
      * string removes it on Windows and macOS. On Linux the tray host falls
      * back to the title given to [TrayBuilder].

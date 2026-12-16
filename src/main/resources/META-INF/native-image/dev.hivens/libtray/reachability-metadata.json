@@ -52,6 +52,7 @@
   "foreign": {
     "downcalls": [
       { "returnType": "jboolean", "parameterTypes": ["void*", "void*", "void*", "void*"] },
+      { "returnType": "jdouble", "parameterTypes": ["void*", "void*"] },
       { "returnType": "jint", "parameterTypes": ["jint", "void*"], "options": { "captureCallState": true } },
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "jint", "jint", "jint", "void*", "void*"] },
       { "returnType": "jint", "parameterTypes": ["void*", "jint", "jint", "void*"], "options": { "captureCallState": true } },

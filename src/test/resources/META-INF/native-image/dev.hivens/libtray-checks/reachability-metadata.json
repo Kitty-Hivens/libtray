@@ -4,6 +4,7 @@
   ],
   "foreign": {
     "downcalls": [
+      { "returnType": "void*", "parameterTypes": ["void*", "jint", "jint", "jint", "jint", "jint"] },
       { "returnType": "void", "parameterTypes": ["void*", "jint", "jlong"] },
       { "returnType": "void", "parameterTypes": ["void*", "jlong"] }
     ]

@@ -3,6 +3,7 @@ package dev.hivens.libtray.macos
 import dev.hivens.libtray.EventDispatcher
 import dev.hivens.libtray.IconScaling
 import dev.hivens.libtray.MenuItemKey
+import dev.hivens.libtray.ScrollSteps
 import dev.hivens.libtray.Tray
 import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
@@ -13,6 +14,7 @@ import dev.hivens.libtray.TraySubscription
 import dev.hivens.libtray.UpcallTarget
 import dev.hivens.libtray.awaitPastInterrupt
 import dev.hivens.libtray.menuItemKeys
+import dev.hivens.libtray.scrolled
 import dev.hivens.libtray.snapshot
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -25,6 +27,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
 
 /**
  * macOS tray backend on top of `NSStatusBar` / `NSStatusItem` via the
@@ -167,6 +170,10 @@ internal class AppKitTrayImpl private constructor(
      */
     private var lastOverlayActivityNanos = 0L
 
+    /** Touchpad movement not yet worth a step, per axis. Main thread only. */
+    private val verticalScroll = ScrollSteps(POINTS_PER_SCROLL_STEP)
+    private val horizontalScroll = ScrollSteps(POINTS_PER_SCROLL_STEP)
+
     init {
         INSTANCE_REGISTRY[instanceId] = this
         installClickHandler()
@@ -182,6 +189,8 @@ internal class AppKitTrayImpl private constructor(
     }
 
     override val isOpen: Boolean get() = open.get()
+
+    override val hasHost: Boolean get() = open.get()
 
     override fun setIcon(iconBytes: ByteArray): Boolean {
         if (!open.get()) return false
@@ -673,6 +682,11 @@ internal class AppKitTrayImpl private constructor(
      */
     private fun handleStatusViewMouse(selector: MemorySegment, event: MemorySegment) {
         if (menuOpen) return
+        // Before the activity mark, since scrolling never reaches the button's action.
+        if (selector.address() == bindings.sel("scrollWheel:").address()) {
+            handleScroll(event)
+            return
+        }
         lastOverlayActivityNanos = System.nanoTime()
         when (selector.address()) {
             bindings.sel("mouseDown:").address() -> {
@@ -695,6 +709,32 @@ internal class AppKitTrayImpl private constructor(
             bindings.sel("rightMouseDown:").address() -> openMenu()
             bindings.sel("otherMouseUp:").address() ->
                 if (msgSendLong(event, "buttonNumber") == MIDDLE_BUTTON_NUMBER) fire(TrayEvent.MiddleActivated)
+        }
+    }
+
+    /**
+     * A touchpad or Magic Mouse reports points and goes on after the fingers
+     * lift, which is left out: momentum would carry a volume control far past
+     * where the user stopped. A wheel reports lines, scaled by acceleration
+     * and below one for a slow notch, so each of its events is at least a step.
+     */
+    private fun handleScroll(event: MemorySegment) {
+        if (msgSendLong(event, "momentumPhase") != 0L) return
+        if (msgSendLong(event, "phase") == NS_EVENT_PHASE_BEGAN) {
+            verticalScroll.reset()
+            horizontalScroll.reset()
+        }
+        val precise = (msgSendLong(event, "hasPreciseScrollingDeltas") and 0xffL) != 0L
+        for (horizontal in listOf(false, true)) {
+            val delta = bindings.handle("objc_msgSend_double")
+                .invokeExact(event, bindings.sel(if (horizontal) "scrollingDeltaX" else "scrollingDeltaY")) as Double
+            if (delta == 0.0) continue
+            val steps = when {
+                precise   -> (if (horizontal) horizontalScroll else verticalScroll).add(delta)
+                delta > 0 -> delta.roundToInt().coerceAtLeast(1)
+                else      -> delta.roundToInt().coerceAtMost(-1)
+            }
+            if (steps != 0) fire(scrolled(steps, horizontal))
         }
     }
 
@@ -870,6 +910,12 @@ internal class AppKitTrayImpl private constructor(
 
         /** `NSEventModifierFlagControl` from NSEvent.h. */
         private const val NS_EVENT_MODIFIER_FLAG_CONTROL: Long = 1L shl 18
+
+        /** `NSEventPhaseBegan` from NSEvent.h. */
+        private const val NS_EVENT_PHASE_BEGAN: Long = 1
+
+        /** Touchpad points that make one step, what Chromium and WebKit count as a wheel tick. */
+        private const val POINTS_PER_SCROLL_STEP = 40.0
 
         /** How long after overlay activity a button action is taken for the same click. */
         private const val OVERLAY_ACTION_SUPPRESS_NANOS: Long = 500_000_000
@@ -1118,6 +1164,7 @@ internal class AppKitTrayImpl private constructor(
         // to the button underneath. Only some of them do anything.
         private val STATUS_VIEW_SELECTORS = listOf(
             "mouseDown:", "mouseUp:", "rightMouseDown:", "rightMouseUp:", "otherMouseDown:", "otherMouseUp:",
+            "scrollWheel:",
         )
 
         /**

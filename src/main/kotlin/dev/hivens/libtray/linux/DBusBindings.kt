@@ -44,6 +44,8 @@ internal class DBusBindings internal constructor(
 
         /** Message types from dbus/dbus-protocol.h -- only method calls owe a reply. */
         const val DBUS_MESSAGE_TYPE_METHOD_CALL: Int = 1
+        const val DBUS_MESSAGE_TYPE_METHOD_RETURN: Int = 2
+        const val DBUS_MESSAGE_TYPE_ERROR: Int = 3
         const val DBUS_MESSAGE_TYPE_SIGNAL: Int = 4
 
         /** Type signatures from dbus/dbus-protocol.h. Single-byte ASCII. */
@@ -140,7 +142,7 @@ internal class DBusBindings internal constructor(
             ),
             // Match rules -- used to observe NameOwnerChanged for the
             // StatusNotifierWatcher so the item re-registers when the tray
-            // host restarts (issue #10).
+            // host restarts (issue #10), and the watcher's host signals.
             Triple("dbus_bus_add_match",
                 null,                                          // void
                 listOf(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS), // conn, rule, error*
@@ -188,6 +190,15 @@ internal class DBusBindings internal constructor(
             // The unique name a message came from, or for the bus daemon's own
             // signals "org.freedesktop.DBus", which no client can take.
             Triple("dbus_message_get_sender",
+                ValueLayout.ADDRESS,
+                listOf(ValueLayout.ADDRESS),
+            ),
+            // Which call a method return or error answers, and the error's name.
+            Triple("dbus_message_get_reply_serial",
+                ValueLayout.JAVA_INT,                          // dbus_uint32_t
+                listOf(ValueLayout.ADDRESS),
+            ),
+            Triple("dbus_message_get_error_name",
                 ValueLayout.ADDRESS,
                 listOf(ValueLayout.ADDRESS),
             ),

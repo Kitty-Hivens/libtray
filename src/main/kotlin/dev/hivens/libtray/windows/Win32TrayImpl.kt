@@ -172,6 +172,8 @@ internal class Win32TrayImpl private constructor(
 
     override val isOpen: Boolean get() = open.get()
 
+    override val hasHost: Boolean get() = open.get()
+
     override fun setTooltip(text: String): Boolean = synchronized(shellLock) {
         if (!open.get()) return false
         tooltip = text

@@ -312,6 +312,7 @@ class SniHostTest {
             Triple(DBusTestClient.ITEM_PATH, "org.freedesktop.DBus.Properties", "GetAll"),
             Triple(DBusTestClient.MENU_PATH, "com.canonical.dbusmenu", "GetProperty"),
             Triple(DBusTestClient.MENU_PATH, "com.canonical.dbusmenu", "Event"),
+            Triple(DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE, "Scroll"),
         )
         for ((path, iface, member) in calls) {
             shouldThrow<IllegalStateException> { host.callNoResult(name, path, iface, member) }
@@ -453,6 +454,96 @@ class SniHostTest {
     }
 
     @Test
+    fun `hasHost follows the hosts the watcher has and HostChanged reports each change`() {
+        val events = LinkedBlockingQueue<TrayEvent>()
+        DBusTestClient.Watcher(hosts = 0).use { watcher ->
+            val tray = open("org.libtray.HostTest.HasHost")
+            tray.onEvent { events.add(it) }
+            tray.hasHost shouldBe false
+
+            watcher.addHost()
+            take(events) shouldBe TrayEvent.HostChanged(true)
+            tray.hasHost shouldBe true
+
+            // One of two hosts leaving still leaves one, and a second one
+            // coming changes nothing.
+            watcher.addHost()
+            watcher.removeHost()
+            events.poll(300, TimeUnit.MILLISECONDS) shouldBe null
+            tray.hasHost shouldBe true
+
+            watcher.removeHost()
+            take(events) shouldBe TrayEvent.HostChanged(false)
+            tray.hasHost shouldBe false
+        }
+    }
+
+    @Test
+    fun `hasHost is known as soon as the tray is created and false once it is closed`() {
+        DBusTestClient.Watcher().use {
+            val tray = open("org.libtray.HostTest.HasHostAtOnce")
+            tray.hasHost shouldBe true
+            tray.close()
+            tray.hasHost shouldBe false
+        }
+    }
+
+    @Test
+    fun `the watcher itself coming and going changes hasHost`() {
+        val events = LinkedBlockingQueue<TrayEvent>()
+        for (name in listOf(DBusTestClient.WATCHER_NAME, DBusTestClient.FDO_WATCHER_NAME)) {
+            withClue(name) {
+                val tray = open("org.libtray.HostTest.WatcherGone")
+                tray.onEvent { events.add(it) }
+                tray.hasHost shouldBe false
+                DBusTestClient.Watcher(name).use {
+                    take(events) shouldBe TrayEvent.HostChanged(true)
+                }
+                take(events) shouldBe TrayEvent.HostChanged(false)
+                tray.close()
+            }
+        }
+    }
+
+    @Test
+    fun `a watcher without the host property counts as having a host`() {
+        DBusTestClient.Watcher(hosts = null).use {
+            open("org.libtray.HostTest.NoHostProperty").hasHost shouldBe true
+        }
+    }
+
+    @Test
+    fun `a host signal alone does not change hasHost`() {
+        val events = LinkedBlockingQueue<TrayEvent>()
+        DBusTestClient.Watcher(hosts = 0).use { watcher ->
+            val tray = open("org.libtray.HostTest.HostSignalOnly")
+            tray.onEvent { events.add(it) }
+            watcher.announceHostOnly()
+            events.poll(500, TimeUnit.MILLISECONDS) shouldBe null
+            tray.hasHost shouldBe false
+        }
+    }
+
+    @Test
+    fun `scrolling reaches the listener as steps in a direction`() {
+        val name = "org.libtray.HostTest.Scroll"
+        val events = LinkedBlockingQueue<TrayEvent>()
+        open(name).onEvent { events.add(it) }
+
+        // waybar, up by one notch. Then a Qt host's notch up and, as KDE
+        // apps accept any case, one to the right.
+        scroll(name, -1, "vertical")
+        take(events) shouldBe TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1)
+        scroll(name, 120, "vertical")
+        take(events) shouldBe TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1)
+        scroll(name, -240, "Horizontal")
+        take(events) shouldBe TrayEvent.Scrolled(TrayEvent.ScrollDirection.RIGHT, 2)
+
+        scroll(name, 0, "vertical")
+        events.poll(200, TimeUnit.MILLISECONDS) shouldBe null
+    }
+
+    @Test
     fun `answers the host within the latency budget`() {
         val name = "org.libtray.HostTest.Latency"
         val delivered = LinkedBlockingQueue<Long>()
@@ -537,6 +628,10 @@ class SniHostTest {
 
     private fun callEventGroup(name: String, args: List<Arg>) =
         host.callNoResult(name, DBusTestClient.MENU_PATH, "com.canonical.dbusmenu", "EventGroup", args)
+
+    private fun scroll(name: String, delta: Int, orientation: String) =
+        host.callNoResult(name, DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE, "Scroll",
+            listOf(Arg.Int32(delta), Arg.Str(orientation)))
 
     private fun xy() = listOf(Arg.Int32(0), Arg.Int32(0))
 

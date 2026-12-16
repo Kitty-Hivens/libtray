@@ -39,6 +39,7 @@ import kotlin.system.exitProcess
  *  - a second tray's menu item reaches that tray, not the first
  *  - primary press and release with macosMenuOnPrimaryClick false: Activated
  *  - middle release: MiddleActivated
+ *  - wheel and touchpad scrolling in each direction: Scrolled
  *  - a press on the button itself, as VoiceOver does: Activated
  *  - right press opens the menu, and close() from the MenuRequested listener
  *    tears the item down while the menu is still tracking
@@ -139,6 +140,20 @@ fun main() {
     clicks.send(overlay, "otherMouseUp:", NS_OTHER_MOUSE_UP, button = 2)
     expect(events, TrayEvent.MiddleActivated, "middle click")
 
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = 1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "wheel up")
+    clicks.scroll(overlay, CG_SCROLL_LINES, vertical = -1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.DOWN, 1), "wheel down")
+    clicks.scroll(overlay, CG_SCROLL_LINES, horizontal = 1)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.LEFT, 1), "wheel left")
+    // 30 points are short of a step, 60 complete one.
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
+    clicks.scroll(overlay, CG_SCROLL_PIXELS, vertical = 30)
+    expect(events, TrayEvent.Scrolled(TrayEvent.ScrollDirection.UP, 1), "touchpad up")
+    val extraScroll = events.poll(200, TimeUnit.MILLISECONDS)
+    if (extraScroll != null) fail("60 points of touchpad movement also fired $extraScroll")
+    if (!tray.hasHost) fail("hasHost is false on an open macOS tray")
+
     // Button actions this soon after overlay activity are dropped on purpose.
     Thread.sleep(700)
     val button = tray.statusButtonHandle
@@ -224,7 +239,7 @@ private fun runMainLoopFor(bindings: ObjcBindings, seconds: Double) {
  * then is wrapped by `[NSEvent eventWithCGEvent:]`. Creating a `CGEvent` does
  * not post it, so no permission is involved. The two call shapes here that the
  * library itself does not use are registered for GraalVM native image under
- * the test resources.
+ * the test resources, as is the one that creates a scroll event.
  */
 private class SyntheticClicks(private val bindings: ObjcBindings) {
     private val arena = Arena.ofShared()
@@ -246,6 +261,25 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
     // void CGEventSetFlags(CGEventRef, CGEventFlags)
     private val setFlags = bind("CGEventSetFlags", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG))
 
+    // CGEventRef CGEventCreateScrollWheelEvent2(CGEventSourceRef, CGScrollEventUnit, uint32_t count, int32_t, int32_t, int32_t)
+    private val createScroll = bind(
+        "CGEventCreateScrollWheelEvent2",
+        FunctionDescriptor.of(
+            ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+        ),
+    )
+
+    /** One scroll event in [unit], positive up and left, sent to [view]'s `scrollWheel:`. */
+    fun scroll(view: MemorySegment, unit: Int, vertical: Int = 0, horizontal: Int = 0) {
+        val cgEvent = createScroll.invokeExact(MemorySegment.NULL, unit, 2, vertical, horizontal, 0) as MemorySegment
+        if (cgEvent.address() == 0L) fail("CGEventCreateScrollWheelEvent2 returned NULL")
+        val event = bindings.handle("objc_msgSend_id_id")
+            .invokeExact(bindings.cls("NSEvent"), bindings.sel("eventWithCGEvent:"), cgEvent) as MemorySegment
+        if (event.address() == 0L) fail("eventWithCGEvent: returned nil for a scroll event")
+        bindings.handle("objc_msgSend_void_id").invokeExact(view, bindings.sel("scrollWheel:"), event) as Unit
+    }
+
     fun send(view: MemorySegment, selector: String, type: Long, button: Long = 0) {
         val cgEvent = create.invokeExact(MemorySegment.NULL) as MemorySegment
         if (cgEvent.address() == 0L) fail("CGEventCreate returned NULL")
@@ -260,6 +294,10 @@ private class SyntheticClicks(private val bindings: ObjcBindings) {
         bindings.handle("objc_msgSend_void_id").invokeExact(view, bindings.sel(selector), event) as Unit
     }
 }
+
+// CGScrollEventUnit.
+private const val CG_SCROLL_PIXELS = 0
+private const val CG_SCROLL_LINES = 1
 
 private const val NS_LEFT_MOUSE_DOWN = 1L
 private const val NS_LEFT_MOUSE_UP = 2L

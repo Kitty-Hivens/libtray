@@ -3,6 +3,31 @@
 All notable changes to libtray will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+`TrayEvent` has two new kinds and `Tray` a new property, see the README's
+migration section.
+
+### Added
+- `Tray.hasHost` and `TrayEvent.HostChanged`: whether there is a tray to show
+  the icon in, so an application can tell before it hides its last window
+  there. On Linux it is the watcher's `IsStatusNotifierHostRegistered`, asked
+  again whenever a host or the watcher comes or goes, and false without a
+  watcher or a session bus. Windows and macOS always have a place for the icon,
+  so there it is true while the tray is open and the event never fires.
+- `TrayEvent.Scrolled`: scrolling over the icon, as a direction and a number of
+  wheel notches. On Linux it comes from the SNI `Scroll` call, which was
+  answered and dropped before. Plasma passes Qt's 120 per notch, positive up,
+  while waybar, swaybar and the GNOME extension pass 1, positive down, and both
+  are brought to the same steps. On macOS touchpad movement is added up and its
+  momentum left out. Windows does not report the wheel to notification icons.
+
+### Fixed
+- Linux: a watcher that appeared while the tray was being created, after the
+  registration failed and before the item subscribed to `NameOwnerChanged`, was
+  missed, and the icon stayed away until the watcher restarted. The item now
+  subscribes first.
+
 ## [0.3.0]
 
 `TrayBuilder` gained a property, so a jar compiled against 0.2.0 has to be

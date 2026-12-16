@@ -10,6 +10,7 @@ import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
 import dev.hivens.libtray.TraySubscription
 import dev.hivens.libtray.joinPastInterrupt
+import dev.hivens.libtray.scrolled
 import dev.hivens.libtray.snapshot
 import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
@@ -79,6 +80,7 @@ internal class SniTrayImpl internal constructor(
     private val connection: MemorySegment,
     private val itemId: String,
     initial: TrayBuilder,
+    initialHost: Boolean = false,
 ) : Tray {
 
     private val log = LoggerFactory.getLogger("libtray.SniTray")
@@ -132,6 +134,18 @@ internal class SniTrayImpl internal constructor(
     private val menuLock = Any()
     private val layoutRevision = AtomicInteger(0)
     private val open = AtomicBoolean(true)
+
+    /** The watcher's last word on whether a tray host is registered. Written by the I/O thread. */
+    @Volatile private var hostRegistered: Boolean = initialHost
+
+    /** Serial of the [queryHost] call still unanswered, or 0. I/O thread only. */
+    private var hostQuerySerial = 0
+
+    /** Index in [WATCHER_NAMES] of the watcher that call went to. I/O thread only. */
+    private var hostQueryWatcher = 0
+
+    /** I/O thread only. */
+    private val scroll = HostScroll()
 
     private val events = EventDispatcher("libtray-events-${ProcessHandle.current().pid()}")
 
@@ -204,6 +218,8 @@ internal class SniTrayImpl internal constructor(
     }
 
     override val isOpen: Boolean get() = open.get()
+
+    override val hasHost: Boolean get() = open.get() && hostRegistered
 
     override fun setTooltip(text: String): Boolean {
         if (!open.get()) return false
@@ -368,6 +384,7 @@ internal class SniTrayImpl internal constructor(
                     // With exit_on_disconnect off it no longer _exit()s us, but
                     // read_write now returns immediately -- sleep so a dead bus
                     // doesn't pin a core. Nothing to recover until a fresh launch.
+                    setHost(false)
                     Thread.sleep(1_000)
                     continue
                 }
@@ -430,6 +447,12 @@ internal class SniTrayImpl internal constructor(
 
     private fun dispatchOne(msg: MemorySegment) {
         val type   = bindings.handle("dbus_message_get_type").invokeExact(msg) as Int
+        // Replies carry no member. The only call this loop does not wait out
+        // itself is the host query.
+        if (type == DBusBindings.DBUS_MESSAGE_TYPE_METHOD_RETURN || type == DBusBindings.DBUS_MESSAGE_TYPE_ERROR) {
+            handleHostReply(msg, type)
+            return
+        }
         val member = readMessageString(bindings.handle("dbus_message_get_member"),    msg) ?: return
         val path   = readMessageString(bindings.handle("dbus_message_get_path"),      msg) ?: ""
         val iface  = readMessageString(bindings.handle("dbus_message_get_interface"), msg) ?: run {
@@ -448,12 +471,16 @@ internal class SniTrayImpl internal constructor(
         if (type == DBusBindings.DBUS_MESSAGE_TYPE_SIGNAL) {
             if (iface == "org.freedesktop.DBus" && member == "NameOwnerChanged" && isFromBus(msg)) {
                 handleNameOwnerChanged(msg)
+            } else if (iface in WATCHER_NAMES && member in HOST_SIGNALS) {
+                // The signal is one host's, so the watcher is asked what is
+                // left. That also makes a forged one harmless.
+                if (member == HOST_REGISTERED) scroll.reset()
+                queryHost()
             }
             return
         }
 
-        // Everything below is a method call we answer. Method returns and
-        // errors are dropped without a (wrongly-typed) reply.
+        // Everything below is a method call we answer.
         if (type != DBusBindings.DBUS_MESSAGE_TYPE_METHOD_CALL) return
 
         when (iface) {
@@ -476,7 +503,7 @@ internal class SniTrayImpl internal constructor(
                     "Activate"          -> { fire(TrayEvent.Activated);       replyEmpty(msg) }
                     "SecondaryActivate" -> { fire(TrayEvent.MiddleActivated); replyEmpty(msg) }
                     "ContextMenu"       -> { fire(TrayEvent.MenuRequested);   replyEmpty(msg) }
-                    "Scroll"            -> replyEmpty(msg)  // no scroll events in TrayEvent for now
+                    "Scroll"            -> handleScroll(msg)
                     else                -> replyUnknownMethod(msg, iface, member)
                 }
             }
@@ -524,9 +551,71 @@ internal class SniTrayImpl internal constructor(
             bindings.handle("dbus_message_iter_next").invokeExact(iter) as Int  // skip old_owner
             bindings.handle("dbus_message_iter_next").invokeExact(iter) as Int  // to new_owner
             val newOwner = readBasicString(call, iter) ?: ""
-            if (newOwner.isEmpty()) return  // watcher went away; nothing to do until it returns
-            log.info("StatusNotifierWatcher gained a new owner ({}); re-registering {}", name, itemId)
-            Arena.ofConfined().use { reg -> registerWithWatcher(bindings, connection, itemId, reg) }
+            if (newOwner.isNotEmpty()) {
+                log.info("StatusNotifierWatcher gained a new owner ({}); re-registering {}", name, itemId)
+                Arena.ofConfined().use { reg -> registerWithWatcher(bindings, connection, itemId, reg) }
+                scroll.reset()
+            }
+            queryHost()
+        }
+    }
+
+    /**
+     * Ask the watcher whether a tray host is registered. The answer arrives in
+     * [handleHostReply] through the dispatch loop, so a watcher that hangs
+     * holds up neither this thread nor close(). A newer query replaces an
+     * unanswered one. I/O thread only.
+     */
+    private fun queryHost(watcher: Int = 0) {
+        Arena.ofConfined().use { call ->
+            val msg = newHostQuery(bindings, WATCHER_NAMES[watcher], call) ?: return
+            val serial = call.allocate(ValueLayout.JAVA_INT)
+            val sent = try {
+                bindings.handle("dbus_connection_send").invokeExact(connection, msg, serial) as Int
+            } finally {
+                bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
+            }
+            if (sent == 0) return
+            hostQuerySerial = serial.get(ValueLayout.JAVA_INT, 0)
+            hostQueryWatcher = watcher
+        }
+    }
+
+    private fun handleHostReply(msg: MemorySegment, type: Int) {
+        val serial = bindings.handle("dbus_message_get_reply_serial").invokeExact(msg) as Int
+        if (serial == 0 || serial != hostQuerySerial) return
+        hostQuerySerial = 0
+        if (type == DBusBindings.DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+            setHost(Arena.ofConfined().use { call -> readHostReply(bindings, msg, call) })
+            return
+        }
+        val error = readMessageString(bindings.handle("dbus_message_get_error_name"), msg) ?: ""
+        if (error in NO_OWNER_ERRORS && hostQueryWatcher + 1 < WATCHER_NAMES.size) {
+            queryHost(hostQueryWatcher + 1)
+        } else {
+            setHost(error !in NO_WATCHER_ERRORS)
+        }
+    }
+
+    private fun setHost(registered: Boolean) {
+        if (hostRegistered == registered) return
+        hostRegistered = registered
+        log.info("Tray host {}", if (registered) "registered" else "gone")
+        fire(TrayEvent.HostChanged(registered))
+    }
+
+    /** Scroll(delta: i, orientation: s). See [HostScroll] for what hosts put in delta. */
+    private fun handleScroll(msg: MemorySegment) {
+        Arena.ofConfined().use { call ->
+            val iter = call.allocate(bindings.messageIterLayout)
+            bindings.handle("dbus_message_iter_init").invokeExact(msg, iter) as Int
+            val delta = readInt(call, iter) ?: return replyInvalidArgs(msg, "Scroll takes (is)")
+            bindings.handle("dbus_message_iter_next").invokeExact(iter) as Int
+            val orientation = readBasicString(call, iter) ?: return replyInvalidArgs(msg, "Scroll takes (is)")
+            val horizontal = orientation.equals("horizontal", ignoreCase = true)
+            val steps = scroll.steps(delta, horizontal)
+            if (steps != 0) fire(scrolled(steps, horizontal))
+            replyEmpty(msg)
         }
     }
 
@@ -1361,8 +1450,32 @@ internal class SniTrayImpl internal constructor(
 
         private const val WATCHER_NAME_KDE = "org.kde.StatusNotifierWatcher"
         private const val WATCHER_NAME_FDO = "org.freedesktop.StatusNotifierWatcher"
-        private const val SERVICE_UNKNOWN = "org.freedesktop.DBus.Error.ServiceUnknown"
-        private const val NAME_HAS_NO_OWNER = "org.freedesktop.DBus.Error.NameHasNoOwner"
+
+        /** The watcher names in the order they are tried. */
+        private val WATCHER_NAMES = listOf(WATCHER_NAME_KDE, WATCHER_NAME_FDO)
+
+        private const val HOST_REGISTERED = "StatusNotifierHostRegistered"
+        private val HOST_SIGNALS = listOf(HOST_REGISTERED, "StatusNotifierHostUnregistered")
+
+        /** What the bus answers for a name nobody owns. */
+        private val NO_OWNER_ERRORS = setOf(
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        )
+
+        /**
+         * Errors that mean no watcher answered, empty standing for a call that
+         * could not be made. Any other comes from a watcher that is there and
+         * does not know the property.
+         */
+        private val NO_WATCHER_ERRORS = NO_OWNER_ERRORS + setOf(
+            "",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        )
         private const val EVENT_GROUP_ARGS = "EventGroup takes a(isvu)"
 
         /** `DBUS_MAXIMUM_ARRAY_LENGTH` from dbus-protocol.h: 64 MiB of array data. */
@@ -1406,7 +1519,7 @@ internal class SniTrayImpl internal constructor(
         private const val JOIN_TIMEOUT_MS: Long = 2_000
 
         /**
-         * Reply timeout for the RegisterStatusNotifierItem call. Runs on the
+         * Reply timeout for a blocking call to the watcher. Registration runs on the
          * I/O thread when a watcher reappears, so it has to finish inside
          * [JOIN_TIMEOUT_MS] or a close() racing a tray-host restart would
          * abandon the thread mid-call. A watcher that has not answered in a
@@ -1587,6 +1700,19 @@ internal class SniTrayImpl internal constructor(
                     return@use null
                 }
 
+                // Before the registration and the host query below, so a watcher
+                // or host that comes or goes in between is not missed. The
+                // signals wait in the connection's queue for the I/O thread.
+                for (text in MATCH_RULES) {
+                    runCatching {
+                        bindings.handle("dbus_bus_add_match").invokeExact(conn, setup.allocateUtf8(text), error) as Unit
+                        // add_match fills the DBusError on failure, and libdbus
+                        // heap-allocates its name / message strings -- the
+                        // confined arena does not own them.
+                        freeError(bindings, error)
+                    }.onFailure { log.warn("AddMatch failed for {}", text, it) }
+                }
+
                 // Tell the desktop's tray host we're here. Failure isn't
                 // fatal — the host might come up later and discover us
                 // via well-known name listing — but log so a "no icon
@@ -1596,23 +1722,101 @@ internal class SniTrayImpl internal constructor(
                         "until a tray host comes online", itemId)
                 }
 
-                // Re-register when the watcher restarts (issue #10): subscribe to
-                // NameOwnerChanged; dispatchOne filters it to a watcher name and
-                // re-announces on a new owner. Also recovers the cold-start case.
-                runCatching {
-                    val rule = setup.allocateUtf8(
-                        "type='signal',sender='org.freedesktop.DBus'," +
-                            "interface='org.freedesktop.DBus',member='NameOwnerChanged'",
-                    )
-                    bindings.handle("dbus_bus_add_match").invokeExact(conn, rule, error) as Unit
-                    // add_match fills the DBusError on failure, and libdbus
-                    // heap-allocates its name / message strings -- the
-                    // confined arena does not own them.
-                    freeError(bindings, error)
-                }.onFailure { log.warn("AddMatch for NameOwnerChanged failed", it) }
-
-                SniTrayImpl(bindings, conn, itemId, builder)
+                val hasHost = askForHost(bindings, conn, setup)
+                if (!hasHost) log.info("No tray host is registered yet")
+                SniTrayImpl(bindings, conn, itemId, builder, hasHost)
             }
+        }
+
+        /**
+         * NameOwnerChanged, to register again when the watcher restarts (issue
+         * #10) and to recover the cold-start case, and the host signals of
+         * either watcher. [dispatchOne] filters what they let through.
+         */
+        private val MATCH_RULES: List<String> = listOf(
+            "type='signal',sender='org.freedesktop.DBus'," +
+                "interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+        ) + WATCHER_NAMES.flatMap { watcher ->
+            HOST_SIGNALS.map { "type='signal',sender='$watcher',interface='$watcher',member='$it'" }
+        }
+
+        /** `Properties.Get` of the watcher's IsStatusNotifierHostRegistered, or null when it could not be built. */
+        private fun newHostQuery(bindings: DBusBindings, watcher: String, arena: Arena): MemorySegment? {
+            val msg = bindings.handle("dbus_message_new_method_call").invokeExact(
+                arena.allocateUtf8(watcher), arena.allocateUtf8("/StatusNotifierWatcher"),
+                arena.allocateUtf8("org.freedesktop.DBus.Properties"), arena.allocateUtf8("Get"),
+            ) as MemorySegment
+            if (msg.address() == 0L) return null
+            val iter = arena.allocate(bindings.messageIterLayout)
+            bindings.handle("dbus_message_iter_init_append").invokeExact(msg, iter) as Unit
+            for (argument in listOf(watcher, "IsStatusNotifierHostRegistered")) {
+                val ptr = arena.allocate(ValueLayout.ADDRESS)
+                ptr.set(ValueLayout.ADDRESS, 0, arena.allocateUtf8(argument))
+                bindings.handle("dbus_message_iter_append_basic")
+                    .invokeExact(iter, DBusBindings.DBUS_TYPE_STRING.toInt(), ptr) as Int
+            }
+            return msg
+        }
+
+        /** The boolean in a reply to [newHostQuery]. A watcher that answers with anything else has not said no. */
+        private fun readHostReply(bindings: DBusBindings, reply: MemorySegment, arena: Arena): Boolean {
+            val argType = bindings.handle("dbus_message_iter_get_arg_type")
+            val iter = arena.allocate(bindings.messageIterLayout)
+            if ((bindings.handle("dbus_message_iter_init").invokeExact(reply, iter) as Int) == 0) return true
+            // Checked first: recursing into a value that is no container ends the process.
+            if ((argType.invokeExact(iter) as Int) != DBusBindings.DBUS_TYPE_VARIANT.toInt()) return true
+            val value = arena.allocate(bindings.messageIterLayout)
+            bindings.handle("dbus_message_iter_recurse").invokeExact(iter, value) as Unit
+            if ((argType.invokeExact(value) as Int) != DBusBindings.DBUS_TYPE_BOOLEAN.toInt()) return true
+            val out = arena.allocate(ValueLayout.JAVA_INT)
+            bindings.handle("dbus_message_iter_get_basic").invokeExact(value, out) as Unit
+            return out.get(ValueLayout.JAVA_INT, 0) != 0
+        }
+
+        /** The host query made while the tray is created, before there is an I/O thread to answer to. */
+        private fun askForHost(bindings: DBusBindings, conn: MemorySegment, setup: Arena): Boolean {
+            for (watcher in WATCHER_NAMES) {
+                var registered = false
+                val error = runCatching {
+                    val msg = newHostQuery(bindings, watcher, setup) ?: return@runCatching ""
+                    callBlocking(bindings, conn, msg, setup) { registered = readHostReply(bindings, it, setup) }
+                }.getOrDefault("")
+                if (error == null) return registered
+                if (error !in NO_OWNER_ERRORS) return error !in NO_WATCHER_ERRORS
+            }
+            return false
+        }
+
+        /**
+         * Send [msg], which this frees, wait for the reply and hand it to
+         * [read]. Null on success, otherwise the D-Bus error name.
+         */
+        private inline fun callBlocking(
+            bindings: DBusBindings,
+            conn: MemorySegment,
+            msg: MemorySegment,
+            setup: Arena,
+            read: (MemorySegment) -> Unit,
+        ): String? {
+            val error = setup.allocate(bindings.errorLayout)
+            bindings.handle("dbus_error_init").invokeExact(error) as Unit
+            val reply = bindings.handle("dbus_connection_send_with_reply_and_block").invokeExact(
+                conn, msg, WATCHER_REPLY_TIMEOUT_MS, error,
+            ) as MemorySegment
+            bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
+            if (reply.address() != 0L) {
+                try {
+                    read(reply)
+                } finally {
+                    bindings.handle("dbus_message_unref").invokeExact(reply) as Unit
+                }
+            }
+            if ((bindings.handle("dbus_error_is_set").invokeExact(error) as Int) == 0) return null
+            // DBusError starts with its name, a const char*.
+            val name = error.get(ValueLayout.ADDRESS, 0)
+            val errorName = if (name.address() == 0L) "" else name.reinterpret(Long.MAX_VALUE).getString(0)
+            freeError(bindings, error)
+            return errorName
         }
 
         /**
@@ -1629,7 +1833,7 @@ internal class SniTrayImpl internal constructor(
             setup: Arena,
         ): Boolean {
             val kde = registerWith(bindings, conn, itemId, setup, WATCHER_NAME_KDE) ?: return true
-            if (kde != SERVICE_UNKNOWN && kde != NAME_HAS_NO_OWNER) return false
+            if (kde !in NO_OWNER_ERRORS) return false
             return registerWith(bindings, conn, itemId, setup, WATCHER_NAME_FDO) == null
         }
 
@@ -1663,23 +1867,7 @@ internal class SniTrayImpl internal constructor(
                 bindings.handle("dbus_message_iter_append_basic")
                     .invokeExact(iter, DBusBindings.DBUS_TYPE_STRING.toInt(), ptrBuf) as Int
 
-                val error = setup.allocate(bindings.errorLayout)
-                bindings.handle("dbus_error_init").invokeExact(error) as Unit
-                val reply = bindings.handle("dbus_connection_send_with_reply_and_block").invokeExact(
-                    conn, msg, WATCHER_REPLY_TIMEOUT_MS, error,
-                ) as MemorySegment
-                bindings.handle("dbus_message_unref").invokeExact(msg) as Unit
-                if (reply.address() != 0L) {
-                    bindings.handle("dbus_message_unref").invokeExact(reply) as Unit
-                }
-                val errorSet = bindings.handle("dbus_error_is_set").invokeExact(error) as Int
-                if (errorSet != 0) {
-                    // DBusError starts with its name, a const char*.
-                    val name = error.get(ValueLayout.ADDRESS, 0)
-                    val errorName = if (name.address() == 0L) "" else name.reinterpret(Long.MAX_VALUE).getString(0)
-                    bindings.handle("dbus_error_free").invokeExact(error) as Unit
-                    errorName
-                } else null
+                callBlocking(bindings, conn, msg, setup) {}
             }.getOrDefault("")
         }
     }
