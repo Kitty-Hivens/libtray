@@ -31,7 +31,8 @@ package dev.hivens.libtray
  *   size the Win32 backend accepts. Set to null to send the original
  *   bytes untouched. Linux then refuses an icon from just below 4096x4096
  *   pixels, since its pixels no longer fit the one D-Bus array they share
- *   with the item's other properties.
+ *   with the item's other properties, or subsamples it when
+ *   [subsampleOversizedIcons] is set.
  * @property linuxBusName Optional well-known D-Bus name for the Linux
  *   StatusNotifierItem. Defaults to the existing
  *   `org.kde.StatusNotifierItem-PID-N` name. Flatpak apps can set a name

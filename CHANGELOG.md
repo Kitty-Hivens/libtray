@@ -3,10 +3,10 @@
 All notable changes to libtray will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.4.0]
 
-`TrayEvent` has two new kinds and `Tray` a new property, see the README's
-migration section.
+`TrayEvent` has two new kinds and `Tray` a new property, and Kotlin consumers
+need Kotlin 2.4 or later. The README's migration section has the details.
 
 ### Added
 - `Tray.hasHost` and `TrayEvent.HostChanged`: whether there is a tray to show
@@ -24,18 +24,22 @@ migration section.
   momentum left out. Windows does not report the wheel to notification icons.
 
 ### Changed
+- Windows: `Tray.create` returns a tray when the shell has not taken the icon
+  yet, where it returned null. `hasHost` is false until it has, and `setTooltip`
+  and `setIcon` return false but keep the change for when the icon is shown.
 - Linux: with `maxIconSize = null`, an icon is refused from 64 KiB of pixels
-  below 4096x4096 instead of from exactly that size, see below.
-
+  below 4096x4096 instead of from exactly that size, see below. With
+  `subsampleOversizedIcons` it is subsampled instead.
 - macOS: `setTooltip`, `setIcon` and `setMenu` return false when the change,
   made on the main thread, failed. They logged nothing and returned true.
+- The Kotlin standard library dependency is 2.5.0, and the library is compiled
+  with Kotlin 2.5, whose metadata compilers before 2.4 do not read.
 
 ### Fixed
 - Windows: an application started at login ahead of Explorer, or while it
-  hangs, got no tray, as `Tray.create` returned null when the shell did not
-  take the icon or did not answer within five seconds. It now
-  returns a tray whose `hasHost` is false, offers the icon again every second
-  for a minute, and on every `TaskbarCreated` after that.
+  hangs, got no tray, as `Tray.create` gave up when the shell did not take the
+  icon or did not answer within five seconds. The tray now offers the icon
+  again every second for a minute, and on every `TaskbarCreated` after that.
 - macOS: creating a tray on the main thread of an application whose toolkit
   pumps events itself, such as SWT or GLFW, made it a menu bar agent without a
   Dock icon. An application that is already set up is now left as it is.
@@ -62,7 +66,8 @@ migration section.
 - Linux: a watcher that answered the registration with an error, as one that
   owns its name before it is ready does, was never asked again. It is now
   retried for about 30 seconds. Registering again also no longer blocks the
-  D-Bus thread, so a watcher that hangs cannot hold up replies or `close()`.
+  D-Bus thread, where a watcher that hung delayed replies to the tray host by
+  up to a second.
 - Linux: with `maxIconSize = null`, an icon just small enough for the
   `IconPixmap` property still made the bus daemon disconnect the item at the
   first `GetAll`, whose reply holds every property in one array.
