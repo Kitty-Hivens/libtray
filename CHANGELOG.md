@@ -13,8 +13,9 @@ migration section.
   the icon in, so an application can tell before it hides its last window
   there. On Linux it is the watcher's `IsStatusNotifierHostRegistered`, asked
   again whenever a host or the watcher comes or goes, and false without a
-  watcher or a session bus. Windows and macOS always have a place for the icon,
-  so there it is true while the tray is open and the event never fires.
+  watcher or a session bus. On Windows it is whether the notification area has
+  taken the icon. macOS always has a place for it, so there it is true while
+  the tray is open and the event never fires.
 - `TrayEvent.Scrolled`: scrolling over the icon, as a direction and a number of
   wheel notches. On Linux it comes from the SNI `Scroll` call, which was
   answered and dropped before. Plasma passes Qt's 120 per notch, positive up,
@@ -26,7 +27,22 @@ migration section.
 - Linux: with `maxIconSize = null`, an icon is refused from 64 KiB of pixels
   below 4096x4096 instead of from exactly that size, see below.
 
+- macOS: `setTooltip`, `setIcon` and `setMenu` return false when the change,
+  made on the main thread, failed. They logged nothing and returned true.
+
 ### Fixed
+- Windows: an application started at login ahead of Explorer got no tray, as
+  `Tray.create` returned null when the shell did not take the icon. It now
+  returns a tray whose `hasHost` is false, offers the icon again every second
+  for a minute, and on every `TaskbarCreated` after that.
+- macOS: creating a tray on the main thread of an application whose toolkit
+  pumps events itself, such as SWT or GLFW, made it a menu bar agent without a
+  Dock icon. An application that is already set up is now left as it is.
+- macOS: bytes that are no icon put the text placeholder beside the old icon
+  instead of in its place.
+- macOS: a setter called on the main thread overtook changes other threads had
+  queued before it, and the older one stayed.
+- macOS: a press on the icon released somewhere else still fired `Activated`.
 - Linux: on Plasma and GNOME, a menu item enabled by the same `setMenu` call
   that added, removed or moved another item stayed greyed out and could not be
   clicked. libtray sent only a layout update and left `enabled` out when true,

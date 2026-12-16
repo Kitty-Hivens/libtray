@@ -295,6 +295,9 @@ internal class ObjcBindings private constructor(
          */
         const val NS_APP_POLICY_ACCESSORY: Long = 1L
 
+        /** `NSApplicationActivationPolicyProhibited`, what a process without a bundle starts with. */
+        const val NS_APP_POLICY_PROHIBITED: Long = 2L
+
         /**
          * Load runtime + AppKit + Foundation into a fresh shared arena
          * and bind every symbol in [LOAD_SET]. Returns null when not on

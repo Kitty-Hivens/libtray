@@ -207,7 +207,7 @@ internal class AppKitTrayImpl private constructor(
 
     override fun setTooltip(text: String): Boolean {
         if (!open.get()) return false
-        return runCatching { applyTooltip(text); true }.getOrElse { t ->
+        return runCatching { applyTooltip(text) }.getOrElse { t ->
             log.warn("setTooltip threw", t); false
         }
     }
@@ -226,7 +226,6 @@ internal class AppKitTrayImpl private constructor(
                     },
                 )
             }
-            true
         }.getOrElse { t ->
             log.warn("setMenu threw", t); false
         }
@@ -346,12 +345,11 @@ internal class AppKitTrayImpl private constructor(
         val fitted = IconScaling.fit(rawPngBytes, maxIconSize, log, subsampleOversized) ?: return false
         // An icon that already fits comes back as the caller's own array, and
         // the main queue reads it after this returns.
-        showIcon(if (fitted === rawPngBytes) fitted.copyOf() else fitted)
-        return true
+        return showIcon(if (fitted === rawPngBytes) fitted.copyOf() else fitted)
     }
 
     /** Install already scaled [pngBytes] on the button, on the main queue. */
-    private fun showIcon(pngBytes: ByteArray) {
+    private fun showIcon(pngBytes: ByteArray): Boolean =
         runOnMainQueue {
             autoreleasepool {
                 val nsData = bindings.nsData(pngBytes)
@@ -367,6 +365,10 @@ internal class AppKitTrayImpl private constructor(
                     .invokeExact(allocated, bindings.sel("initWithData:"), nsData) as MemorySegment
                 if (image.address() == 0L) {
                     log.warn("[NSImage initWithData:] returned NULL -- invalid PNG? Falling back to text title.")
+                    // The button shows image and title side by side, so the old image has to go.
+                    bindings.handle("objc_msgSend_void_id").invokeExact(
+                        statusButton, bindings.sel("setImage:"), MemorySegment.NULL,
+                    ) as Unit
                     setButtonTitle("●")
                     return@autoreleasepool
                 }
@@ -390,7 +392,6 @@ internal class AppKitTrayImpl private constructor(
                 log.debug("applyIcon: setImage: dispatched to status button (template=NO)")
             }
         }
-    }
 
     /**
      * Set a text title on the status button as a visible fallback —
@@ -416,7 +417,7 @@ internal class AppKitTrayImpl private constructor(
         runOnMainQueue { autoreleasepool { setButtonTitle(text) } }
     }
 
-    private fun applyTooltip(text: String) {
+    private fun applyTooltip(text: String): Boolean =
         runOnMainQueue {
             autoreleasepool {
                 val nsString = bindings.nsString(text)
@@ -425,7 +426,6 @@ internal class AppKitTrayImpl private constructor(
                 ) as Unit
             }
         }
-    }
 
     /**
      * Bring the kept NSMenu in line with [menu], creating it on first use, and
@@ -433,7 +433,7 @@ internal class AppKitTrayImpl private constructor(
      * are updated in place, so a menu on screen changes under the user instead
      * of going stale, and a click on it still reaches the item it shows.
      */
-    private fun applyMenu(menu: TrayMenu) {
+    private fun applyMenu(menu: TrayMenu): Boolean =
         runOnMainQueue {
             autoreleasepool {
                 val root = menuModel ?: ShownMenu(newMenu()).also {
@@ -443,11 +443,8 @@ internal class AppKitTrayImpl private constructor(
                 syncItems(root, menu.items, null)
             }
         }
-    }
 
-    private fun clearMenu() {
-        runOnMainQueue { autoreleasepool { releaseMenuModel() } }
-    }
+    private fun clearMenu(): Boolean = runOnMainQueue { autoreleasepool { releaseMenuModel() } }
 
     /**
      * Drop the kept menu and our references to it. A menu on screen stays up:
@@ -676,7 +673,8 @@ internal class AppKitTrayImpl private constructor(
      *
      * A primary press opens the menu right away when it should, the way a
      * status item menu opens on press, and otherwise only highlights the
-     * button so the release can fire Activated. A secondary press always
+     * button so the release can fire Activated. Let go away from the icon, the
+     * press is called off, as with any button. A secondary press always
      * asks for the menu. The middle button reports on release, like the
      * other backends.
      */
@@ -703,13 +701,50 @@ internal class AppKitTrayImpl private constructor(
                 setHighlighted(false)
                 if (primaryPressPending) {
                     primaryPressPending = false
-                    fire(TrayEvent.Activated)
+                    if (isOverStatusItem(event)) fire(TrayEvent.Activated)
                 }
             }
             bindings.sel("rightMouseDown:").address() -> openMenu()
             bindings.sel("otherMouseUp:").address() ->
                 if (msgSendLong(event, "buttonNumber") == MIDDLE_BUTTON_NUMBER) fire(TrayEvent.MiddleActivated)
         }
+    }
+
+    /**
+     * Whether the pointer of [event] is inside the status item's window, which
+     * spans just the item. An event that belongs to no window cannot tell, and
+     * counts as inside.
+     */
+    private fun isOverStatusItem(event: MemorySegment): Boolean {
+        val msgSendId = bindings.handle("objc_msgSend_id")
+        val window = msgSendId.invokeExact(statusView, bindings.sel("window")) as MemorySegment
+        val eventWindow = msgSendId.invokeExact(event, bindings.sel("window")) as MemorySegment
+        if (window.address() == 0L || eventWindow.address() != window.address()) return true
+        // NSPoint is x, y and NSRect is x, y, width, height.
+        val point = structProperty(event, "locationInWindow", 2) ?: return true
+        val frame = structProperty(window, "frame", 4) ?: return true
+        return point[0] in 0.0..frame[2] && point[1] in 0.0..frame[3]
+    }
+
+    /**
+     * The [count] CGFloats of a struct [property] of [receiver]. Read through
+     * the NSValue that key-value coding wraps it in, since a struct returned
+     * from `objc_msgSend` itself needs another entry point per architecture.
+     */
+    private fun structProperty(receiver: MemorySegment, property: String, count: Int): DoubleArray? {
+        var fields: DoubleArray? = null
+        autoreleasepool {
+            val value = bindings.handle("objc_msgSend_id_id")
+                .invokeExact(receiver, bindings.sel("valueForKey:"), bindings.nsString(property)) as MemorySegment
+            if (value.address() == 0L) return@autoreleasepool
+            Arena.ofConfined().use { tmp ->
+                val buffer = tmp.allocate(ValueLayout.JAVA_DOUBLE, count.toLong())
+                bindings.handle("objc_msgSend_void_id_long")
+                    .invokeExact(value, bindings.sel("getValue:size:"), buffer, buffer.byteSize()) as Unit
+                fields = DoubleArray(count) { buffer.getAtIndex(ValueLayout.JAVA_DOUBLE, it.toLong()) }
+            }
+        }
+        return fields
     }
 
     /**
@@ -855,7 +890,12 @@ internal class AppKitTrayImpl private constructor(
 
     /**
      * Run [action] on the Cocoa main thread (issue #3). Already there -> run
-     * inline, otherwise enqueue it (see [enqueueOnMainQueue]).
+     * inline, otherwise enqueue it (see [enqueueOnMainQueue]). What other
+     * threads queued before an inline call runs first, or the older of two
+     * changes would be the one that stays.
+     *
+     * False when the tray is closed, the action could not be queued, or it ran
+     * here and threw.
      *
      * The queued body re-checks [open] on the main thread rather than
      * trusting the check made here at enqueue time. close() flips [open]
@@ -864,15 +904,16 @@ internal class AppKitTrayImpl private constructor(
      * NSStatusItem, and one that had started finishes before the teardown
      * runs behind it.
      */
-    private fun runOnMainQueue(action: () -> Unit) {
-        if (!open.get()) return
+    private fun runOnMainQueue(action: () -> Unit): Boolean {
+        if (!open.get()) return false
         if (isCocoaMainThread(bindings)) {
-            runCatching { action() }
-            return
+            runMainActions()
+            if (!open.get()) return false
+            return runCatching { action() }.onFailure { log.warn("A tray change on the Cocoa main thread threw", it) }.isSuccess
         }
-        if (!enqueueOnMainQueue { if (open.get()) action() }) {
-            log.warn("Could not queue a tray change on the Cocoa main thread, so it is dropped")
-        }
+        val queued = enqueueOnMainQueue { if (open.get()) action() }
+        if (!queued) log.warn("Could not queue a tray change on the Cocoa main thread, so it is dropped")
+        return queued
     }
 
     private fun enqueueOnMainQueue(action: () -> Unit): Boolean = enqueueOnMainQueue(bindings, action) != null
@@ -1306,10 +1347,15 @@ internal class AppKitTrayImpl private constructor(
          * application. Main thread, like every other use of NSApp here.
          */
         private fun hostRunsApplication(bindings: ObjcBindings): Boolean {
-            val global = bindings.applicationGlobal
-            if (global.address() == 0L) return false
-            val app = global.reinterpret(ValueLayout.ADDRESS.byteSize()).get(ValueLayout.ADDRESS, 0)
+            val app = existingApplication(bindings)
             return app.address() != 0L && isNSAppRunning(bindings, app)
+        }
+
+        /** The application object if somebody created it already, otherwise NULL. */
+        private fun existingApplication(bindings: ObjcBindings): MemorySegment {
+            val global = bindings.applicationGlobal
+            if (global.address() == 0L) return MemorySegment.NULL
+            return global.reinterpret(ValueLayout.ADDRESS.byteSize()).get(ValueLayout.ADDRESS, 0)
         }
 
         /** Build the status item and the tray around it, showing the already scaled [icon]. Cocoa main thread only. */
@@ -1425,6 +1471,12 @@ internal class AppKitTrayImpl private constructor(
          * owns the loop, leave NSApp untouched and just install the status
          * item: the host has already done the bootstrap we'd otherwise do.
          *
+         * Toolkits such as SWT and GLFW never call `[NSApp run]` and pump the
+         * events themselves, so `isRunning` stays false for them. There it
+         * takes an application that existed before and has a policy other than
+         * Prohibited, the one an unbundled process starts with, to tell that
+         * somebody set it up. Accessory would take its Dock icon and menu bar.
+         *
          * **Run loop ownership.** This method never calls `[NSApp run]`.
          * The host application owns the Cocoa main run loop; Compose
          * Desktop / Skiko / JavaFX do this by virtue of being Cocoa apps.
@@ -1437,12 +1489,19 @@ internal class AppKitTrayImpl private constructor(
         private fun ensureNSApplicationInitialised(bindings: ObjcBindings) {
             runCatching {
                 val cls = bindings.cls("NSApplication")
+                val existedBefore = existingApplication(bindings).address() != 0L
                 val app = bindings.handle("objc_msgSend_id")
                     .invokeExact(cls, bindings.sel("sharedApplication")) as MemorySegment
                 if (app.address() == 0L) return@runCatching
 
                 if (isNSAppRunning(bindings, app)) {
                     log.info("[create] NSApplication already running (host-owned); leaving activation policy + launch state to the host")
+                    return@runCatching
+                }
+
+                val policy = bindings.handle("objc_msgSend_long").invokeExact(app, bindings.sel("activationPolicy")) as Long
+                if (existedBefore && policy != ObjcBindings.NS_APP_POLICY_PROHIBITED) {
+                    log.info("[create] NSApplication is already set up (activation policy {}), leaving it as it is", policy)
                     return@runCatching
                 }
 
