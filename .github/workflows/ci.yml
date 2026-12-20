@@ -99,8 +99,8 @@ jobs:
       - name: Require dbus-daemon
         if: runner.os == 'Linux'
         run: command -v dbus-daemon
-      # The tracing agent's view of the same program on the JVM, for updating
-      # the platform-specific JDK entries in the shipped metadata.
+      # The tracing agent's view of the same program on the JVM, for when the
+      # native check finds something missing from the shipped metadata.
       - name: Record with the native-image agent
         run: ./gradlew nativeAgentRun --stacktrace
       - name: Build and run the native check

@@ -6,9 +6,8 @@ import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
 import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
-import dev.hivens.libtray.hex
-import dev.hivens.libtray.samplePoints
 import dev.hivens.libtray.solidPng
+import dev.hivens.libtray.pngDeclaring
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
@@ -306,22 +305,28 @@ class Win32TrayTest {
     }
 
     @Test
-    fun `every test icon reaches the shell the right way up`() {
+    fun `every test icon reaches the shell decoded, scaled and the right way up`() {
         // Read back from the HICON the shell got, the step where icons once
         // came out upside down: CreateIcon takes rows top-down, unlike a DIB.
-        // RGB only, as CreateIcon is free to treat alpha its own way.
         val tray = open() as Win32TrayImpl
         try {
-            val problems = ICON_FIXTURES.mapNotNull { icon ->
-                if (!tray.setIcon(icon.bytes())) return@mapNotNull "${icon.name} was refused"
-                val handle = tray.currentIconHandle ?: return@mapNotNull "${icon.name} left no icon"
-                val size = icon.shownSize
-                val pixels = IconReadback.pixels(handle, size)
-                val shown = samplePoints(size, size).map { (x, y) -> pixels[y * size + x] and 0xFFFFFF }
-                val expected = listOf(icon.corner, icon.opposite).map { it and 0xFFFFFF }
-                if (shown == expected) null else "${icon.name} is held as ${hex(shown)}, expected ${hex(expected)}"
-            }
-            problems shouldBe emptyList()
+            ICON_FIXTURES.mapNotNull { icon -> shownIconProblem(tray, icon) } shouldBe emptyList()
+        } finally {
+            tray.close()
+        }
+    }
+
+    @Test
+    fun `an icon past the pixel budget is refused before it is decoded and the current one stays`() {
+        val tray = open() as Win32TrayImpl
+        try {
+            val before = tray.currentIconHandle
+            // A few hundred bytes that declare 8000 x 8000, 244 MiB decoded.
+            tray.setIcon(pngDeclaring(8000, 8000)) shouldBe false
+            tray.currentIconHandle shouldBe before
+            // Bytes no decoder reads are refused the same way.
+            tray.setIcon(byteArrayOf(1, 2, 3)) shouldBe false
+            tray.currentIconHandle shouldBe before
         } finally {
             tray.close()
         }

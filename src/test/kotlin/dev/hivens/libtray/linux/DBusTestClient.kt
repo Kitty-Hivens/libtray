@@ -7,7 +7,6 @@ import java.lang.foreign.MemorySegment
 import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
-import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -121,17 +120,6 @@ internal class DBusTestClient : AutoCloseable {
         )
     }
 
-    // The library only writes fixed arrays, so reading one back is bound here.
-    // The native check uses it, and its shape, void(ptr, ptr, ptr), is one the
-    // shipped metadata already registers for dbus_bus_add_match.
-    private val getFixedArray: MethodHandle by lazy {
-        val symbol = SymbolLookup.libraryLookup("libdbus-1.so.3", bindings.arena)
-            .find("dbus_message_iter_get_fixed_array").orElseThrow()
-        Linker.nativeLinker().downcallHandle(
-            symbol, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
-        )
-    }
-
     /** `Properties.Get` of a string or object path property. */
     fun getStringProperty(destination: String, name: String): String =
         call(destination, ITEM_PATH, "org.freedesktop.DBus.Properties", "Get",
@@ -164,32 +152,6 @@ internal class DBusTestClient : AutoCloseable {
             val width = readInt(struct, arena)
             bindings.handle("dbus_message_iter_next").invokeExact(struct) as Int
             width to readInt(struct, arena)
-        }
-
-    /** One `IconPixmap` entry: [argb] holds the pixels row by row from the top. */
-    class Pixmap(val width: Int, val height: Int, val argb: IntArray) {
-        fun pixel(x: Int, y: Int): Int = argb[y * width + x]
-    }
-
-    /** The first pixmap in `IconPixmap` with its pixels, or null when the array is empty. */
-    fun firstIconPixmap(destination: String): Pixmap? =
-        call(destination, ITEM_PATH, "org.freedesktop.DBus.Properties", "Get",
-            listOf(Arg.Str(ITEM_IFACE), Arg.Str("IconPixmap"))) { reply, arena ->
-            val array = recurse(recurse(firstArg(reply, arena), arena), arena)
-            if (argType(array) == DBusBindings.DBUS_TYPE_INVALID) return@call null
-            val struct = recurse(array, arena)
-            val width = readInt(struct, arena)
-            bindings.handle("dbus_message_iter_next").invokeExact(struct) as Int
-            val height = readInt(struct, arena)
-            bindings.handle("dbus_message_iter_next").invokeExact(struct) as Int
-            val bytesIter = recurse(struct, arena)
-            val data = arena.allocate(ValueLayout.ADDRESS)
-            val count = arena.allocate(ValueLayout.JAVA_INT)
-            getFixedArray.invokeExact(bytesIter, data, count) as Unit
-            val n = count.get(ValueLayout.JAVA_INT, 0)
-            check(n == width * height * 4) { "IconPixmap holds $n bytes for ${width}x$height" }
-            val bytes = data.get(ValueLayout.ADDRESS, 0).reinterpret(n.toLong())
-            Pixmap(width, height, IntArray(width * height) { i -> bytes.get(ARGB_NETWORK_ORDER, i * 4L) })
         }
 
     /** The D-Bus type codes of everything `GetAll` returns for [iface] on [path], by property. */
@@ -237,10 +199,15 @@ internal class DBusTestClient : AutoCloseable {
         }
 
     /** Start receiving the dbusmenu signals tray items send, for [menuSignals]. */
-    fun watchMenu() = Arena.ofConfined().use { arena ->
+    fun watchMenu() = watch(MENU_IFACE)
+
+    /** Start receiving the StatusNotifierItem signals tray items send, for [itemSignals]. */
+    fun watchItem() = watch(ITEM_IFACE)
+
+    private fun watch(iface: String) = Arena.ofConfined().use { arena ->
         val error = newError(arena)
         bindings.handle("dbus_bus_add_match").invokeExact(
-            connection, arena.allocateUtf8("type='signal',interface='com.canonical.dbusmenu'"), error,
+            connection, arena.allocateUtf8("type='signal',interface='$iface'"), error,
         ) as Unit
         check((bindings.handle("dbus_error_is_set").invokeExact(error) as Int) == 0) { "AddMatch failed: ${errorText(error)}" }
     }
@@ -249,7 +216,12 @@ internal class DBusTestClient : AutoCloseable {
      * The dbusmenu signals that arrive within [waitMs], in order. A
      * LayoutUpdated comes as "LayoutUpdated N", N being the menu it names.
      */
-    fun menuSignals(waitMs: Long): List<String> {
+    fun menuSignals(waitMs: Long): List<String> = signals(MENU_IFACE, waitMs)
+
+    /** The StatusNotifierItem signals that arrive within [waitMs], in order. */
+    fun itemSignals(waitMs: Long): List<String> = signals(ITEM_IFACE, waitMs)
+
+    private fun signals(wanted: String, waitMs: Long): List<String> {
         val members = mutableListOf<String>()
         val deadline = System.nanoTime() + waitMs * 1_000_000
         while (System.nanoTime() < deadline) {
@@ -262,9 +234,8 @@ internal class DBusTestClient : AutoCloseable {
                     val iface = bindings.handle("dbus_message_get_interface").invokeExact(msg) as MemorySegment
                     val member = bindings.handle("dbus_message_get_member").invokeExact(msg) as MemorySegment
                     // The bus also sends this connection its own NameAcquired.
-                    val fromMenu = iface.address() != 0L &&
-                        iface.reinterpret(Long.MAX_VALUE).getString(0) == "com.canonical.dbusmenu"
-                    if (type == DBusBindings.DBUS_MESSAGE_TYPE_SIGNAL && fromMenu && member.address() != 0L) {
+                    val fromWanted = iface.address() != 0L && iface.reinterpret(Long.MAX_VALUE).getString(0) == wanted
+                    if (type == DBusBindings.DBUS_MESSAGE_TYPE_SIGNAL && fromWanted && member.address() != 0L) {
                         val name = member.reinterpret(Long.MAX_VALUE).getString(0)
                         members += if (name != "LayoutUpdated") name else Arena.ofConfined().use { arena ->
                             val args = firstArg(msg, arena)
@@ -542,11 +513,9 @@ internal class DBusTestClient : AutoCloseable {
         const val ITEM_PATH = "/StatusNotifierItem"
         const val MENU_PATH = "/MenuBar"
         const val ITEM_IFACE = "org.kde.StatusNotifierItem"
+        const val MENU_IFACE = "com.canonical.dbusmenu"
         const val WATCHER_NAME = "org.kde.StatusNotifierWatcher"
         const val FDO_WATCHER_NAME = "org.freedesktop.StatusNotifierWatcher"
-
-        /** One `IconPixmap` pixel: ARGB32 in network byte order, so A, R, G, B. */
-        private val ARGB_NETWORK_ORDER: ValueLayout.OfInt = ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN)
         private const val CALL_TIMEOUT_MS = 2_000
     }
 }

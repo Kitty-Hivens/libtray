@@ -6,6 +6,7 @@ import dev.hivens.libtray.macos.AppKitTrayImpl
 import dev.hivens.libtray.macos.ObjcBindings
 import dev.hivens.libtray.windows.Win32Bindings
 import dev.hivens.libtray.windows.Win32TrayImpl
+import dev.hivens.libtray.windows.WicDecoder
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import java.io.File
@@ -21,9 +22,9 @@ import java.lang.reflect.Modifier
  * lookups registered at build time, so a downcall shape or an upcall target
  * added without updating the file would fail only in a consumer's native
  * build. This rebuilds the expected file from the descriptor lists the
- * backends bind from, plus the JDK entries for libtray's AWT and ImageIO use
- * kept in src/test/resources/native-image/awt-imageio-entries.txt, and fails
- * when the committed file differs.
+ * backends bind from and the upcall targets they declare, and fails when the
+ * committed file differs. libtray decodes no images itself, so it needs no
+ * JDK entries for AWT or ImageIO.
  *
  * To regenerate: `LIBTRAY_WRITE_NATIVE_METADATA=1 ./gradlew test --tests '*NativeImageMetadataTest'`.
  */
@@ -70,7 +71,7 @@ class NativeImageMetadataTest {
             .filter { it.extension == "kt" && ".downcallHandle(" in it.readText() }
             .map { it.name }
             .toSet()
-        binders shouldBe setOf("DBusBindings.kt", "Win32Bindings.kt", "ObjcBindings.kt", "Win32TrayImpl.kt")
+        binders shouldBe setOf("DBusBindings.kt", "Win32Bindings.kt", "ObjcBindings.kt", "Win32TrayImpl.kt", "WicDecoder.kt")
         // Win32TrayImpl binds the pre-instance DefWindowProcW fallback with the WndProc shape.
         Win32Bindings.DOWNCALL_DESCRIPTORS.contains(Win32Bindings.WNDPROC_DESCRIPTOR) shouldBe true
     }
@@ -87,50 +88,32 @@ class NativeImageMetadataTest {
     }
 
     private fun render(): String {
-        val plain = (DBusBindings.DOWNCALL_DESCRIPTORS + Win32Bindings.DOWNCALL_DESCRIPTORS + ObjcBindings.DOWNCALL_DESCRIPTORS)
-            .map { signature(it) }
+        val plain = (
+            DBusBindings.DOWNCALL_DESCRIPTORS + Win32Bindings.DOWNCALL_DESCRIPTORS + WicDecoder.DOWNCALL_DESCRIPTORS +
+                ObjcBindings.DOWNCALL_DESCRIPTORS
+            ).map { signature(it) }
         // The schema leaves which states are captured to run time, so the flag alone is enough.
         val capturing = Win32Bindings.CAPTURING_DOWNCALL_DESCRIPTORS
             .map { signature(it, """"options": { "captureCallState": true }""") }
         val downcalls = (plain + capturing).distinct().sorted()
         val upcalls = UPCALL_TARGETS.map { signature(it.descriptor) }.distinct().sorted()
 
-        val (jdkReflection, jdkResources) = jdkEntries()
-        val upcallReflection = UPCALL_TARGETS.groupBy { it.owner }.entries.sortedBy { it.key.name }.map { (owner, targets) ->
+        val reflection = UPCALL_TARGETS.groupBy { it.owner }.entries.sortedBy { it.key.name }.map { (owner, targets) ->
             val methodLines = targets.sortedBy { it.method }.joinToString(",\n") { target ->
                 val types = target.descriptor.toMethodType().parameterList().joinToString(", ") { "\"${it.name}\"" }
                 """        { "name": "${target.method}", "parameterTypes": [$types] }"""
             }
             "    {\n      \"type\": \"${owner.name}\",\n      \"methods\": [\n$methodLines\n      ]\n    }"
-        }
-        val reflection = (upcallReflection + jdkReflection.map { "    $it" }).joinToString(",\n")
-        val resources = jdkResources.joinToString(",\n") { "    $it" }
+        }.joinToString(",\n")
         return buildString {
             append("{\n")
             append("  \"reflection\": [\n").append(reflection).append("\n  ],\n")
-            append("  \"resources\": [\n").append(resources).append("\n  ],\n")
             append("  \"foreign\": {\n")
             append("    \"downcalls\": [\n").append(downcalls.joinToString(",\n") { "      $it" }).append("\n    ],\n")
             append("    \"upcalls\": [\n").append(upcalls.joinToString(",\n") { "      $it" }).append("\n    ]\n")
             append("  }\n")
             append("}\n")
         }
-    }
-
-    /** The REFLECTION and RESOURCES sections of awt-imageio-entries.txt, one JSON entry per line. */
-    private fun jdkEntries(): Pair<List<String>, List<String>> {
-        val text = javaClass.getResource("/native-image/awt-imageio-entries.txt")?.readText()
-            ?: error("awt-imageio-entries.txt is missing from the test resources")
-        val sections = mutableMapOf<String, MutableList<String>>()
-        var current: MutableList<String>? = null
-        for (line in text.lines()) {
-            when {
-                line.isBlank() || line.startsWith("#") -> Unit
-                line == "REFLECTION" || line == "RESOURCES" -> current = sections.getOrPut(line) { mutableListOf() }
-                else -> current?.add(line) ?: error("entry before any section: $line")
-            }
-        }
-        return sections["REFLECTION"].orEmpty() to sections["RESOURCES"].orEmpty()
     }
 
     private fun signature(descriptor: FunctionDescriptor, options: String? = null): String {

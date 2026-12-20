@@ -79,25 +79,38 @@ specifically) to permit the native calls.
 **GraalVM native image.** The jar ships its reachability metadata in
 `META-INF/native-image/dev.hivens/libtray/`, which `native-image` picks up
 from the classpath: every foreign call shape and upcall the three backends
-use, plus AWT and ImageIO entries for icon handling. Pass
-`--enable-native-access=ALL-UNNAMED` to `native-image` as well. Icon
-decoding goes through AWT, so on Linux and Windows the build writes `libawt`
-and its companion libraries next to the executable, and they have to ship
-with it. CI builds and runs a native check program on Linux, Windows and
+use. Pass `--enable-native-access=ALL-UNNAMED` to `native-image` as well.
+libtray decodes no images and uses no AWT, so nothing ships next to the
+executable. CI builds and runs a native check program on Linux, Windows and
 macOS against the jar and its metadata, using GraalVM for JDK 25. Older
 versions are untested, and the `SharedArenaSupport` option the jar enables
 may not exist on them.
 
-On Linux and Windows the check sets icons of every kind it knows of and
-requires each to decode to the same pixels as on the JVM: palette PNGs at
-1, 4 and 8 bits (as `pngquant` and `optipng` write them), gray PNGs at 1, 8
-and 16 bits, gray with alpha at 8 bits, RGB and RGBA PNGs at 8 and 16 bits,
-and GIF, JPEG and BMP. A PNG and a JPEG among them carry an embedded ICC
-profile, as image editors and phone cameras save them.
+On Windows the check decodes icons of every kind it knows of through WIC
+and reads each back from the icon the shell gets: palette PNGs at 1, 4 and
+8 bits (as `pngquant` and `optipng` write them), gray PNGs at 1, 8 and 16
+bits, gray with alpha at 8 bits, RGB and RGBA PNGs at 8 and 16 bits, GIF,
+JPEG, BMP and a multi-size ICO. On Linux it checks that each reaches the
+tray host as a file with its bytes untouched.
+</details>
 
-On macOS the build writes none of the AWT libraries, so a native image does
-not scale icons. The tray still works: `NSImage` decodes the icon itself and
-shows it at its original size. Pass an icon of 256 pixels or less.
+<details>
+  <summary>Icons</summary>
+
+libtray decodes no icons itself. Each platform does, with its own decoder,
+so the formats are the platform's and a tray never loads AWT into the
+process. PNG works everywhere.
+
+| Platform | Decoded by    | Notes                                                                                                                                                                                                                                                                                |
+|----------|---------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Linux    | the tray host | The icon is written to a file under `XDG_RUNTIME_DIR`, readable by the user alone, and its absolute path published as `IconName`. Plasma, the GNOME AppIndicator extension and Quickshell read PNG, JPEG, GIF, BMP, WebP and SVG. A host that reads only `IconPixmap` shows no icon. |
+| Windows  | WIC           | PNG, JPEG, GIF, BMP, ICO and TIFF. Larger than 256 pixels is scaled down to fit, past 4096x4096 is refused before it is decoded. An embedded ICC profile is not applied.                                                                                                             |
+| macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                 |
+
+On Linux the icon files are named by the SHA-256 of their contents and
+deleted when the process exits. Inside Flatpak they go to
+`$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, the part of the runtime directory the
+host can see.
 </details>
 
 <details>
@@ -211,6 +224,27 @@ null). Single-instance apps can use a fixed name as shown.
 
 <details>
   <summary>Migrating</summary>
+
+### From 0.4.0
+
+`TrayBuilder.maxIconSize` and `TrayBuilder.subsampleOversizedIcons` are gone,
+with their `Builder` setters. They steered the Java decoder libtray no longer
+has. Remove them from the call: the platform scales the icon to the size it
+draws. A jar built against 0.4.0 throws `NoSuchMethodError` until it is
+recompiled.
+
+Behaviour that changed under existing calls:
+
+- On Linux the tray host decodes the icon, so `setIcon` returns true for any
+  bytes once they are written, and a host that cannot read them shows its own
+  missing icon image. A host that reads only the `IconPixmap` property shows no
+  icon.
+- On Linux, JPEG, GIF and BMP keep working through the host's decoder, and
+  SVG and WebP now work as well.
+- On Windows, ICO and TIFF now work, and a JPEG with an embedded ICC profile
+  shows its colours as stored, without the profile applied.
+- On macOS a large icon reaches `NSImage` as it is, where libtray scaled it to
+  256 pixels first, and the status button scales it to the menu bar.
 
 ### From 0.3.0
 

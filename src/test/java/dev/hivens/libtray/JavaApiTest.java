@@ -28,12 +28,12 @@ class JavaApiTest {
         TrayBuilder spec = TrayBuilder.of("MyApp", ICON)
             .tooltip("MyApp")
             .menu(menu)
-            .maxIconSize(128)
+            .linuxBusName("com.example.MyApp.StatusNotifierItem")
             .build();
 
         assertEquals("MyApp", spec.getTitle());
         assertEquals(4, spec.getMenu().getItems().size());
-        assertEquals(128, spec.getMaxIconSize());
+        assertEquals("com.example.MyApp.StatusNotifierItem", spec.getLinuxBusName());
     }
 
     @Test

@@ -6,9 +6,8 @@ import java.util.zip.CRC32
 import java.util.zip.Deflater
 
 /**
- * A solid-colour RGBA PNG built without AWT. The native-image checks use it
- * so that the only AWT and ImageIO work in them is libtray's own, which is
- * what the shipped metadata has to cover.
+ * A solid-colour RGBA PNG built without AWT, so the checks that make sure
+ * libtray loads no AWT or ImageIO do not load them for it.
  */
 internal fun solidPng(size: Int, argb: Int = 0xFFBB86FC.toInt()): ByteArray = solidPngOf(size, size, argb)
 
@@ -35,6 +34,30 @@ internal fun solidPngOf(width: Int, height: Int, argb: Int = 0xFFBB86FC.toInt())
             writeByte(8)   // bit depth
             writeByte(6)   // colour type RGBA
             writeByte(0); writeByte(0); writeByte(0)  // compression, filter, interlace
+        }
+    }.toByteArray()
+    chunk(out, "IHDR", header)
+    chunk(out, "IDAT", compressed.toByteArray())
+    chunk(out, "IEND", ByteArray(0))
+    return out.toByteArray()
+}
+
+/**
+ * A PNG whose header declares [width] x [height] but whose data is a single
+ * row, as a hostile PNG of a few dozen bytes can be. A decoder that trusts the
+ * header allocates the full raster before it finds out.
+ */
+internal fun pngDeclaring(width: Int, height: Int): ByteArray {
+    val deflater = Deflater().apply { setInput(ByteArray(1 + width * 4)); finish() }
+    val compressed = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (!deflater.finished()) compressed.write(buffer, 0, deflater.deflate(buffer))
+    val out = ByteArrayOutputStream()
+    out.write(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 0x0D, 0x0A, 0x1A, 0x0A))
+    val header = ByteArrayOutputStream().also {
+        DataOutputStream(it).apply {
+            writeInt(width); writeInt(height)
+            writeByte(8); writeByte(6); writeByte(0); writeByte(0); writeByte(0)
         }
     }.toByteArray()
     chunk(out, "IHDR", header)
