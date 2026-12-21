@@ -44,6 +44,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal class IconFiles(
     private val log: Logger,
+    private val containerMarkers: List<Path> = CONTAINER_MARKERS,
     private val environment: (String) -> String? = System::getenv,
 ) {
 
@@ -99,19 +100,38 @@ internal class IconFiles(
     }
 
     /**
+     * Whether this process runs in a container without the host's runtime
+     * directory. The host then gets paths to files only the container sees,
+     * and shows no icon. Distrobox and toolbox share the directory and set the
+     * variable, so they do not count.
+     */
+    internal fun containerWithoutRuntimeDir(): Boolean =
+        environment("XDG_RUNTIME_DIR").isNullOrBlank() && containerMarkers.any { Files.exists(it) }
+
+    /**
      * Where this process's directory goes. Missing `XDG_RUNTIME_DIR` is worth a
      * line in the log: a session is required to set it, and without it icons
-     * reach the disk where they otherwise would not.
+     * reach the disk where they otherwise would not. In a container it means
+     * the tray host cannot read them at all.
      */
     private fun parent(): Path {
         val runtimeDir = environment("XDG_RUNTIME_DIR")
         if (runtimeDir.isNullOrBlank()) {
             val tmp = System.getProperty("java.io.tmpdir")
-            log.info(
-                "XDG_RUNTIME_DIR is unset, so tray icons are written under {} instead of the session's tmpfs. " +
-                    "They are deleted when this process exits.",
-                tmp,
-            )
+            if (containerWithoutRuntimeDir()) {
+                log.warn(
+                    "XDG_RUNTIME_DIR is unset in this container, so tray icons are written under {}, where the " +
+                        "tray host cannot read them and shows none. Share the host's XDG_RUNTIME_DIR with the " +
+                        "container and set the variable.",
+                    tmp,
+                )
+            } else {
+                log.info(
+                    "XDG_RUNTIME_DIR is unset, so tray icons are written under {} instead of the session's tmpfs. " +
+                        "They are deleted when this process exits.",
+                    tmp,
+                )
+            }
             return Path.of(tmp)
         }
         val flatpakId = environment("FLATPAK_ID")
@@ -200,6 +220,9 @@ internal class IconFiles(
 
     internal companion object {
         private const val PREFIX = "libtray-icons-"
+
+        /** What podman and docker put in every container they start. */
+        private val CONTAINER_MARKERS = listOf(Path.of("/run/.containerenv"), Path.of("/.dockerenv"))
 
         /** The file whose lock tells that the process owning a directory still runs. */
         internal const val LOCK_FILE = ".lock"

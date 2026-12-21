@@ -155,6 +155,18 @@ class IconFilesTest {
     }
 
     @Test
+    fun `a container without the host's runtime directory is recognised, one that shares it is not`() {
+        val marker = Files.createFile(runtimeDir.resolve(".containerenv"))
+        val absent = runtimeDir.resolve("no-such-marker")
+
+        IconFiles(log, listOf(marker)) { null }.containerWithoutRuntimeDir() shouldBe true
+        // As distrobox and toolbox run: a container, but with the host's directory.
+        IconFiles(log, listOf(marker)) { if (it == "XDG_RUNTIME_DIR") runtimeDir.toString() else null }
+            .containerWithoutRuntimeDir() shouldBe false
+        IconFiles(log, listOf(absent)) { null }.containerWithoutRuntimeDir() shouldBe false
+    }
+
+    @Test
     fun `without a runtime directory the temporary one stands in`() {
         val file = IconFiles(log) { null }.file(png)
         file.parent.parent shouldBe Path.of(System.getProperty("java.io.tmpdir"))

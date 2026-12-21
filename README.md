@@ -107,6 +107,12 @@ process. PNG works everywhere.
 | Windows  | WIC           | PNG, JPEG, GIF, BMP, ICO and TIFF. Larger than 256 pixels is scaled down to fit, past 4096x4096 is refused before it is decoded. An embedded ICC profile is not applied.                                                                                                             |
 | macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                 |
 
+In a container, share the host's runtime directory and set the variable, for
+example `podman run -v "$XDG_RUNTIME_DIR:$XDG_RUNTIME_DIR" -e XDG_RUNTIME_DIR`.
+Without it the tray host gets paths to files only the container sees and
+shows no icon, which libtray logs as a warning. Distrobox and toolbox share
+it already, and Flatpak and Snap are handled.
+
 On Linux the icon files are named by the SHA-256 of their contents and
 deleted when the process exits. A process that is killed leaves them behind,
 and the next libtray process removes them. Inside Flatpak they go to

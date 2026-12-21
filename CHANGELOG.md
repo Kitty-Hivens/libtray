@@ -21,7 +21,9 @@ has the details.
   that is killed leaves them behind, and the next one removes them, telling
   from a file lock that their owner is gone. Inside Flatpak they go to
   `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, which the host sees.
-  A host that reads only `IconPixmap` shows no icon.
+  A host that reads only `IconPixmap` shows no icon, and neither does a host
+  outside a container that does not share the runtime directory, which is
+  logged as a warning.
 - Linux: `setIcon` returns true for any bytes once the file is written, since
   the host decodes them later. Bytes it cannot read show its missing icon image.
 - Windows: icons are decoded and scaled by WIC, which also reads ICO and TIFF
