@@ -3,6 +3,7 @@ package dev.hivens.libtray.windows
 import dev.hivens.libtray.IconFixture
 import dev.hivens.libtray.hex
 import dev.hivens.libtray.samplePoints
+import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -25,7 +26,10 @@ internal fun shownIconProblem(tray: Win32TrayImpl, icon: IconFixture): String? {
     }
     val pixels = IconReadback.pixels(handle, width)
     val shown = samplePoints(width, height).map { (x, y) -> pixels[y * width + x] }
-    return if (icon.matches(shown)) null else "${icon.name} is held as ${hex(shown)}, expected ${hex(listOf(icon.corner, icon.opposite))}"
+    if (icon.matches(shown)) return null
+    // What WIC decoded it to, which says which conversion went wrong.
+    val format = WicDecoder.pixelFormatOf(icon.bytes(), LoggerFactory.getLogger("libtray.test"))
+    return "${icon.name} (WIC format $format) is held as ${hex(shown)}, expected ${hex(listOf(icon.corner, icon.opposite))}"
 }
 
 /**

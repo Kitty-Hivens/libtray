@@ -67,7 +67,14 @@ internal object WicDecoder {
      * is logged. From a multi-image format such as ICO the largest image is
      * taken. Any thread.
      */
-    fun decode(bytes: ByteArray, log: Logger): Pixels? {
+    fun decode(bytes: ByteArray, log: Logger): Pixels? = withSession(log) { decode(bytes) }
+
+    /** The pixel format WIC decodes [bytes] to, as a GUID, or null. For the tests' failure messages. */
+    internal fun pixelFormatOf(bytes: ByteArray, log: Logger): String? =
+        withSession(log) { openFrame(bytes)?.let { pixelFormat(it) } }
+
+    /** Run [block] in a COM apartment and a [Session] that releases what it made. Null when that fails. */
+    private fun <T> withSession(log: Logger, block: Session.() -> T?): T? {
         val exports = bound ?: run {
             log.warn("ole32 is not loadable, so the icon cannot be decoded")
             return null
@@ -80,7 +87,14 @@ internal object WicDecoder {
             return null
         }
         try {
-            return Arena.ofConfined().use { arena -> Session(arena, log).decode(bytes) }
+            return Arena.ofConfined().use { arena ->
+                val session = Session(arena, log)
+                try {
+                    session.block()
+                } finally {
+                    session.releaseAll()
+                }
+            }
         } catch (t: Throwable) {
             log.warn("Decoding the icon with WIC threw", t)
             return null
@@ -92,16 +106,22 @@ internal object WicDecoder {
     /** One decode: the COM objects it creates, released together at the end. */
     private class Session(private val arena: Arena, private val log: Logger) {
         private val held = ArrayList<MemorySegment>()
+        private var factory: MemorySegment = MemorySegment.NULL
 
-        fun decode(bytes: ByteArray): Pixels? = try {
-            decodeHeld(bytes)
-        } finally {
-            for (obj in held.asReversed()) runCatching { vtable(RELEASE).invokeExact(method(obj, SLOT_RELEASE), obj) as Int }
+        fun releaseAll() {
+            for (obj in held.asReversed()) {
+                try {
+                    vtable(RELEASE).invokeExact(method(obj, SLOT_RELEASE), obj) as Int
+                } catch (_: Throwable) {
+                    // Releasing is cleanup, and the rest still has to be released.
+                }
+            }
+            held.clear()
         }
 
-        private fun decodeHeld(bytes: ByteArray): Pixels? {
-            val factory = create() ?: return null
-
+        /** The largest image of [bytes], held, or null when WIC does not read them, which is logged. */
+        fun openFrame(bytes: ByteArray): MemorySegment? {
+            factory = create() ?: return null
             val stream = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_STREAM), factory, it) as Int }
                 ?: return failed("CreateStream")
             val data = arena.allocate(bytes.size.toLong())
@@ -117,7 +137,11 @@ internal object WicDecoder {
                 log.warn("WIC has no decoder for the icon ({} bytes), keeping the current one", bytes.size)
                 return null
             }
-            val frame = largestFrame(decoder) ?: return null
+            return largestFrame(decoder)
+        }
+
+        fun decode(bytes: ByteArray): Pixels? {
+            val frame = openFrame(bytes) ?: return null
             val (width, height) = size(frame) ?: return failed("GetSize")
             if (width <= 0 || height <= 0) return failed("GetSize")
             if (width.toLong() * height > MAX_PIXELS) {
@@ -131,32 +155,57 @@ internal object WicDecoder {
             val scale = minOf(1.0, MAX_EDGE.toDouble() / max(width, height))
             val targetWidth = max(1, (width * scale).roundToInt())
             val targetHeight = max(1, (height * scale).roundToInt())
-            var source = frame
+            // WIC's converter treats a gray format and 32bppBGRA as different
+            // gammas and darkens every mid gray on the way, 0x89 comes out as
+            // 0x40. So a gray image stays in 8bppGray, where it keeps its
+            // values, and is spread to BGRA below.
+            val gray = pixelFormat(frame)?.let(::isGray) == true
+            var source = if (gray) convert(frame, PIXEL_FORMAT_8BPP_GRAY) ?: return null else frame
             if (targetWidth != width || targetHeight != height) {
                 val scaler = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_BITMAP_SCALER), factory, it) as Int }
                     ?: return failed("CreateBitmapScaler")
                 val scaled = vtable(PTR_INT_INT_INT).invokeExact(
-                    method(scaler, SCALER_INITIALIZE), scaler, frame, targetWidth, targetHeight, INTERPOLATION_FANT,
+                    method(scaler, SCALER_INITIALIZE), scaler, source, targetWidth, targetHeight, INTERPOLATION_FANT,
                 ) as Int
                 succeeded(scaled, "scaler Initialize") ?: return null
                 source = scaler
             }
 
-            val converter = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_FORMAT_CONVERTER), factory, it) as Int }
-                ?: return failed("CreateFormatConverter")
-            val converted = vtable(CONVERTER_INIT).invokeExact(
-                method(converter, CONVERTER_INITIALIZE), converter, source, guid(PIXEL_FORMAT_32BPP_BGRA),
-                DITHER_NONE, MemorySegment.NULL, 0.0, PALETTE_CUSTOM,
-            ) as Int
-            succeeded(converted, "converter Initialize") ?: return null
-
-            val stride = targetWidth * 4
+            val bytesPerPixel = if (gray) 1 else 4
+            val converter = convert(source, if (gray) PIXEL_FORMAT_8BPP_GRAY else PIXEL_FORMAT_32BPP_BGRA) ?: return null
+            val stride = targetWidth * bytesPerPixel
             val buffer = arena.allocate(stride.toLong() * targetHeight)
             val copied = vtable(PTR_INT_INT_PTR).invokeExact(
                 method(converter, SOURCE_COPY_PIXELS), converter, MemorySegment.NULL, stride, buffer.byteSize().toInt(), buffer,
             ) as Int
             succeeded(copied, "CopyPixels") ?: return null
-            return Pixels(targetWidth, targetHeight, buffer.toArray(ValueLayout.JAVA_BYTE))
+            val pixels = buffer.toArray(ValueLayout.JAVA_BYTE)
+            return Pixels(targetWidth, targetHeight, if (gray) grayToBgra(pixels) else pixels)
+        }
+
+        /** A converter from [source] to the pixel format [format], held, or null when WIC has none. */
+        private fun convert(source: MemorySegment, format: String): MemorySegment? {
+            val converter = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_FORMAT_CONVERTER), factory, it) as Int }
+                ?: return failed("CreateFormatConverter")
+            val converted = vtable(CONVERTER_INIT).invokeExact(
+                method(converter, CONVERTER_INITIALIZE), converter, source, guid(format),
+                DITHER_NONE, MemorySegment.NULL, 0.0, PALETTE_CUSTOM,
+            ) as Int
+            return succeeded(converted, "converter Initialize")?.let { converter }
+        }
+
+        /** The pixel format GUID of [source] as text, or null when WIC does not say. */
+        fun pixelFormat(source: MemorySegment): String? {
+            val out = arena.allocate(16, 4)
+            val hr = vtable(PTR).invokeExact(method(source, SOURCE_GET_PIXEL_FORMAT), source, out) as Int
+            if (hr < 0) return null
+            val data4 = (0 until 8).joinToString("") { "%02x".format(out.get(ValueLayout.JAVA_BYTE, 8L + it)) }
+            return "%08x-%04x-%04x-%s-%s".format(
+                out.get(ValueLayout.JAVA_INT_UNALIGNED, 0),
+                out.get(ValueLayout.JAVA_SHORT_UNALIGNED, 4),
+                out.get(ValueLayout.JAVA_SHORT_UNALIGNED, 6),
+                data4.substring(0, 4), data4.substring(4),
+            )
         }
 
         /** A new imaging factory, held. */
@@ -241,6 +290,22 @@ internal object WicDecoder {
 
     private fun hex(hr: Int): String = Integer.toHexString(hr)
 
+    /** Whether [format] is one of WIC's integer gray formats, from black and white to 16 bits. */
+    private fun isGray(format: String): Boolean =
+        format.startsWith(WIC_FORMAT_PREFIX) && format.takeLast(2) in GRAY_FORMAT_IDS
+
+    /** 8-bit gray, one byte a pixel, as opaque BGRA. */
+    private fun grayToBgra(gray: ByteArray): ByteArray {
+        val bgra = ByteArray(gray.size * 4)
+        for (i in gray.indices) {
+            bgra[i * 4] = gray[i]
+            bgra[i * 4 + 1] = gray[i]
+            bgra[i * 4 + 2] = gray[i]
+            bgra[i * 4 + 3] = 0xFF.toByte()
+        }
+        return bgra
+    }
+
     // ── ole32 ───────────────────────────────────────────────────────────────
 
     private val EXPORTS: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
@@ -295,6 +360,7 @@ internal object WicDecoder {
     private const val DECODER_GET_FRAME_COUNT = 12               // IWICBitmapDecoder
     private const val DECODER_GET_FRAME = 13
     private const val SOURCE_GET_SIZE = 3                        // IWICBitmapSource, frames and converters alike
+    private const val SOURCE_GET_PIXEL_FORMAT = 4
     private const val SOURCE_COPY_PIXELS = 7
     private const val SCALER_INITIALIZE = 8                      // IWICBitmapScaler, after IWICBitmapSource's 8
     private const val CONVERTER_INITIALIZE = 8                   // IWICFormatConverter, likewise
@@ -315,4 +381,11 @@ internal object WicDecoder {
     private const val CLSID_WIC_IMAGING_FACTORY = "cacaf262-9370-4615-a13b-9f5539da4c0a"
     private const val IID_WIC_IMAGING_FACTORY = "ec5ec8a9-c395-4314-9c77-54d7a935ff70"
     private const val PIXEL_FORMAT_32BPP_BGRA = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
+    private const val PIXEL_FORMAT_8BPP_GRAY = "6fddc324-4e03-4bfe-b185-3d77768dc908"
+
+    /** WIC's native pixel formats share their GUID up to the last byte. */
+    private const val WIC_FORMAT_PREFIX = "6fddc324-4e03-4bfe-b185-3d77768dc9"
+
+    /** The last byte of BlackWhite, 2bppGray, 4bppGray, 8bppGray and 16bppGray. */
+    private val GRAY_FORMAT_IDS = setOf("05", "06", "07", "08", "0b")
 }
