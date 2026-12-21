@@ -17,8 +17,10 @@ has the details.
   decides the formats: Qt on Plasma and Quickshell, gdk-pixbuf on GNOME, which
   read PNG, JPEG, GIF, BMP, WebP and SVG among others. The files live in a
   directory of the process's own under `XDG_RUNTIME_DIR`, readable by the user
-  alone, named by the SHA-256 of their contents and deleted on exit. Inside
-  Flatpak they go to `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, which the host sees.
+  alone, named by the SHA-256 of their contents and deleted on exit. A process
+  that is killed leaves them behind, and the next one removes them, telling
+  from a file lock that their owner is gone. Inside Flatpak they go to
+  `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, which the host sees.
   A host that reads only `IconPixmap` shows no icon.
 - Linux: `setIcon` returns true for any bytes once the file is written, since
   the host decodes them later. Bytes it cannot read show its missing icon image.

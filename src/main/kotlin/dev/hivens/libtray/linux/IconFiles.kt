@@ -1,12 +1,17 @@
 package dev.hivens.libtray.linux
 
 import org.slf4j.Logger
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -29,6 +34,13 @@ import java.util.concurrent.ConcurrentHashMap
  * by that name, which is safe because a name never changes its contents. They
  * live until the process exits: a host reads the file whenever it redraws, on
  * its own schedule, and may still hold the previous name after a setIcon.
+ *
+ * A process that is killed, or crashes, never gets to delete them. So each
+ * process holds a lock on a file in its directory for as long as it runs, and
+ * removes the directories of the others whose lock it can take, since the
+ * kernel releases a lock when its owner dies. A PID in the name would not do:
+ * two instances of a Flatpak app share the directory they live in, but each has
+ * a PID namespace of its own.
  */
 internal class IconFiles(
     private val log: Logger,
@@ -40,6 +52,9 @@ internal class IconFiles(
 
     @Volatile private var directory: Path? = null
     @Volatile private var unusable = false
+
+    /** Holds the lock on [directory]'s [LOCK_FILE] while this process runs. Never closed. */
+    @Volatile private var lockChannel: FileChannel? = null
 
     /** The directory the files go to, or null when it could not be made. */
     fun directory(): Path? = directoryOrNull()
@@ -114,7 +129,70 @@ internal class IconFiles(
         val created = runCatching { Files.createTempDirectory(parent, PREFIX, ownerOnlyDirectory) }
             .getOrElse { Files.createTempDirectory(parent, PREFIX) }
         created.toFile().deleteOnExit()
+        // Without the lock the icons still work. Where the filesystem refuses
+        // locks, the others cannot take this one either and leave it alone.
+        runCatching {
+            val lockFile = created.resolve(LOCK_FILE)
+            val channel = FileChannel.open(lockFile, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            lockFile.toFile().deleteOnExit()
+            channel.lock()
+            lockChannel?.let { old -> runCatching { old.close() } }
+            lockChannel = channel
+            lockedHere.add(created)
+            removeAbandoned(parent, created)
+        }.onFailure { log.debug("Could not lock {}, icons left by dead processes stay", created, it) }
         return created
+    }
+
+    /**
+     * Delete the directories under [parent] whose process is gone. Best effort:
+     * one that cannot be read or deleted is left as it is.
+     */
+    private fun removeAbandoned(parent: Path, own: Path) {
+        val owner = runCatching { Files.getOwner(own) }.getOrNull() ?: return
+        val candidates = runCatching {
+            Files.newDirectoryStream(parent, "$PREFIX*").use { stream -> stream.toList() }
+        }.getOrDefault(emptyList())
+        for (dir in candidates) {
+            if (dir == own || dir in lockedHere) continue
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) continue
+            if (runCatching { Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS) }.getOrNull() != owner) continue
+            if (isAbandoned(dir)) {
+                deleteTree(dir)
+                log.debug("Removed tray icons left by a process that is gone: {}", dir)
+            }
+        }
+    }
+
+    /**
+     * Whether nobody holds the lock in [dir]. One without a lock file may be
+     * a moment old, made by a process that has not locked it yet, so it only
+     * counts once it is older than [UNLOCKED_GRACE].
+     */
+    private fun isAbandoned(dir: Path): Boolean {
+        val lockFile = dir.resolve(LOCK_FILE)
+        if (!Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+            val modified = runCatching { Files.getLastModifiedTime(dir).toInstant() }.getOrNull() ?: return false
+            return Duration.between(modified, Instant.now()) > UNLOCKED_GRACE
+        }
+        return runCatching {
+            FileChannel.open(lockFile, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { channel ->
+                val lock = try {
+                    channel.tryLock()
+                } catch (_: OverlappingFileLockException) {
+                    null
+                }
+                lock?.release()
+                lock != null
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun deleteTree(dir: Path) {
+        runCatching {
+            Files.newDirectoryStream(dir).use { stream -> stream.forEach { runCatching { Files.delete(it) } } }
+            Files.delete(dir)
+        }
     }
 
     private fun sha256(bytes: ByteArray): String =
@@ -122,6 +200,19 @@ internal class IconFiles(
 
     internal companion object {
         private const val PREFIX = "libtray-icons-"
+
+        /** The file whose lock tells that the process owning a directory still runs. */
+        internal const val LOCK_FILE = ".lock"
+
+        /** How old a directory without a lock file has to be before it counts as abandoned. */
+        private val UNLOCKED_GRACE: Duration = Duration.ofMinutes(1)
+
+        /**
+         * Directories this process has locked. Closing any channel to a file
+         * drops every lock the process holds on it, so this process never
+         * opens a lock file of its own to test it.
+         */
+        private val lockedHere: MutableSet<Path> = ConcurrentHashMap.newKeySet()
 
         private val ownerOnlyDirectory =
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))

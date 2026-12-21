@@ -108,7 +108,8 @@ process. PNG works everywhere.
 | macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                 |
 
 On Linux the icon files are named by the SHA-256 of their contents and
-deleted when the process exits. Inside Flatpak they go to
+deleted when the process exits. A process that is killed leaves them behind,
+and the next libtray process removes them. Inside Flatpak they go to
 `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, the part of the runtime directory the
 host can see.
 </details>

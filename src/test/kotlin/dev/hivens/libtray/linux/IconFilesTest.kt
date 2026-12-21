@@ -12,7 +12,10 @@ import org.junit.jupiter.api.io.TempDir
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
+import java.time.Instant
+import java.util.concurrent.TimeUnit
 
 /** The file an icon becomes, which the tray host reads and decodes itself. */
 @EnabledOnOs(OS.LINUX)
@@ -46,7 +49,7 @@ class IconFilesTest {
         val first = icons.file(png)
         icons.file(png) shouldBe first
         first.fileName.toString() shouldEndWith ".png"
-        Files.list(first.parent).use { it.toList() }.size shouldBe 1
+        Files.list(first.parent).use { files -> files.filter { it.fileName.toString() != IconFiles.LOCK_FILE }.toList() }.size shouldBe 1
     }
 
     @Test
@@ -102,6 +105,53 @@ class IconFilesTest {
     fun `inside Flatpak the files go where the host can see them`() {
         val shared = Files.createDirectories(runtimeDir.resolve("app/com.example.App"))
         icons("FLATPAK_ID" to "com.example.App").file(png).parent.parent shouldBe shared
+    }
+
+    @Test
+    fun `a directory left by a process that is gone is removed, one whose process runs is not`() {
+        // A process killed with SIGKILL never runs its deleteOnExit hooks.
+        val holder = ProcessBuilder(
+            Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+            "-cp", System.getProperty("java.class.path"), "dev.hivens.libtray.linux.IconFilesHolderKt", runtimeDir.toString(),
+        ).redirectErrorStream(true).start()
+        try {
+            val leftBehind = Path.of(holder.inputStream.bufferedReader().readLine() ?: error("the holder printed nothing")).parent
+
+            // Running: its lock is held, so another process leaves the directory alone.
+            icons().file(png)
+            Files.exists(leftBehind) shouldBe true
+
+            holder.destroyForcibly()
+            holder.waitFor(10, TimeUnit.SECONDS) shouldBe true
+            Files.exists(leftBehind) shouldBe true
+
+            icons().file(png)
+            Files.exists(leftBehind) shouldBe false
+        } finally {
+            holder.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun `a directory without a lock is only removed once it is older than a moment`() {
+        // What a process leaves that died between making its directory and locking it,
+        // or is about to lock it right now.
+        val fresh = Files.createDirectory(runtimeDir.resolve("libtray-icons-fresh"))
+        val old = Files.createDirectory(runtimeDir.resolve("libtray-icons-old"))
+        Files.write(old.resolve("icon-x.png"), png)
+        Files.setLastModifiedTime(old, FileTime.from(Instant.now().minusSeconds(3_600)))
+
+        icons().file(png)
+
+        Files.exists(fresh) shouldBe true
+        Files.exists(old) shouldBe false
+    }
+
+    @Test
+    fun `two trays in one process keep each other's directory`() {
+        val first = icons().file(png).parent
+        icons().file(png)
+        Files.exists(first) shouldBe true
     }
 
     @Test
