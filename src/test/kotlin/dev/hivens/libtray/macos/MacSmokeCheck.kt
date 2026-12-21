@@ -75,7 +75,15 @@ fun main() {
     if (shownWidth != 300L) fail("the status button shows a $shownWidth px icon, expected the 300 px given")
     val scaling = bindings.handle("objc_msgSend_long").invokeExact(tray.statusButtonHandle, bindings.sel("imageScaling")) as Long
     if (scaling != AppKitTrayImpl.NS_IMAGE_SCALE_PROPORTIONALLY_DOWN) fail("the status button scales its image with mode $scaling")
-    step("a large icon shown as given, scaled down by the button")
+    // What a status button scales with when nobody sets it, from one libtray
+    // did not make. When that is the same mode, the check above cannot tell
+    // whether libtray set it.
+    val defaultScaling = defaultStatusButtonScaling(bindings)
+    if (defaultScaling == scaling) {
+        step("a large icon shown as given, scaled down by the button, which a status button does by default too")
+    } else {
+        step("a large icon shown as given, scaled down by the button (default mode $defaultScaling)")
+    }
     if (tray.setIcon(ByteArray(0))) fail("setIcon with no bytes returned true")
     if (shownIconWidth(bindings, tray.statusButtonHandle) != shownWidth) fail("setIcon with no bytes replaced the icon")
     step("setIcon with no bytes refused, icon kept")
@@ -413,6 +421,21 @@ private fun openTray(menuOnPrimaryClick: Boolean): Tray = Tray.create(
 ) ?: fail("Tray.create returned null")
 
 private fun menu() = TrayMenu(TrayMenuItem.Standard("noop", "Noop"), TrayMenuItem.Standard("exit", "Exit"))
+
+/** The image scaling of the button of a status item made without libtray, which is removed again. */
+private fun defaultStatusButtonScaling(bindings: ObjcBindings): Long {
+    val msgSendId = bindings.handle("objc_msgSend_id")
+    val bar = msgSendId.invokeExact(bindings.cls("NSStatusBar"), bindings.sel("systemStatusBar")) as MemorySegment
+    val item = bindings.handle("objc_msgSend_id_double").invokeExact(
+        bar, bindings.sel("statusItemWithLength:"), ObjcBindings.NS_SQUARE_STATUS_ITEM_LENGTH,
+    ) as MemorySegment
+    try {
+        val button = msgSendId.invokeExact(item, bindings.sel("button")) as MemorySegment
+        return bindings.handle("objc_msgSend_long").invokeExact(button, bindings.sel("imageScaling")) as Long
+    } finally {
+        bindings.handle("objc_msgSend_void_id").invokeExact(bar, bindings.sel("removeStatusItem:"), item) as Unit
+    }
+}
 
 /** `[[[button image] representations] firstObject] pixelsWide`, the width of the icon the button shows. */
 private fun shownIconWidth(bindings: ObjcBindings, button: MemorySegment): Long {
