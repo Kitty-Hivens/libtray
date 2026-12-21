@@ -8,7 +8,6 @@ import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
 import dev.hivens.libtray.expect
 import dev.hivens.libtray.fail
-import dev.hivens.libtray.pngDeclaring
 import dev.hivens.libtray.solidPng
 import dev.hivens.libtray.startWatchdog
 import dev.hivens.libtray.step
@@ -44,7 +43,7 @@ fun main() {
     val problems = ICON_FIXTURES.mapNotNull { icon -> shownIconProblem(tray as Win32TrayImpl, icon) }
     if (problems.isNotEmpty()) fail("icons that did not decode as expected: $problems")
     step("all ${ICON_FIXTURES.size} icons decoded by WIC and held the right way up")
-    if (tray.setIcon(pngDeclaring(8000, 8000))) fail("an icon past the pixel budget was taken")
+    if (tray.setIcon(solidPng(5000))) fail("an icon past the pixel budget was taken")
     step("an icon past the pixel budget refused")
 
     post(tray, Win32Bindings.WM_LBUTTONUP)

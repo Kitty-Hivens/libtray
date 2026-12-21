@@ -157,10 +157,13 @@ internal object WicDecoder {
             val targetHeight = max(1, (height * scale).roundToInt())
             var source = frame
             if (targetWidth != width || targetHeight != height) {
+                // Scaled with premultiplied alpha, so the colour a transparent
+                // pixel happens to carry does not bleed into the icon's edge.
+                val premultiplied = convert(frame, PIXEL_FORMAT_32BPP_PBGRA) ?: return null
                 val scaler = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_BITMAP_SCALER), factory, it) as Int }
                     ?: return failed("CreateBitmapScaler")
                 val scaled = vtable(PTR_INT_INT_INT).invokeExact(
-                    method(scaler, SCALER_INITIALIZE), scaler, source, targetWidth, targetHeight, INTERPOLATION_FANT,
+                    method(scaler, SCALER_INITIALIZE), scaler, premultiplied, targetWidth, targetHeight, INTERPOLATION_FANT,
                 ) as Int
                 succeeded(scaled, "scaler Initialize") ?: return null
                 source = scaler
@@ -358,4 +361,5 @@ internal object WicDecoder {
     private const val CLSID_WIC_IMAGING_FACTORY = "cacaf262-9370-4615-a13b-9f5539da4c0a"
     private const val IID_WIC_IMAGING_FACTORY = "ec5ec8a9-c395-4314-9c77-54d7a935ff70"
     private const val PIXEL_FORMAT_32BPP_BGRA = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
+    private const val PIXEL_FORMAT_32BPP_PBGRA = "6fddc324-4e03-4bfe-b185-3d77768dc910"
 }
