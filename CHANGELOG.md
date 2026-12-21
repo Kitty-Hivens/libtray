@@ -30,6 +30,9 @@ has the details.
   pixels is still refused before it is decoded.
 - macOS: the bytes go to `NSImage` as they are, and the status button scales an
   image larger than the menu bar down to fit.
+- Linux and Windows: a grayscale PNG shows the gray levels it stores. The JDK
+  reads gray as linear and lightened it on the way to sRGB, so mid grays were
+  shown too light, 0x40 as 0x89.
 
 ### Removed
 - `TrayBuilder.maxIconSize` and `TrayBuilder.subsampleOversizedIcons`, with

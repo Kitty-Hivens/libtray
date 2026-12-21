@@ -42,8 +42,10 @@ internal class IconFixture(
 
 private const val TEAL = 0xFF03DAC6.toInt()
 private const val PURPLE = 0xFFBB86FC.toInt()
-private const val DARK_GRAY = 0xFF898989.toInt()
-private const val LIGHT_GRAY = 0xFFDFDFDF.toInt()
+// The gray icons store 0x40 and 0xBC. ImageIO showed them as 0x89 and 0xDF,
+// as it reads gray as linear and lightens it on the way to sRGB.
+private const val DARK_GRAY = 0xFF404040.toInt()
+private const val LIGHT_GRAY = 0xFFBCBCBC.toInt()
 
 internal val ICON_FIXTURES = listOf(
     IconFixture("rgba8-32.png", "png depth=8 colourType=6", TEAL, PURPLE),

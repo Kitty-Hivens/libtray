@@ -155,12 +155,7 @@ internal object WicDecoder {
             val scale = minOf(1.0, MAX_EDGE.toDouble() / max(width, height))
             val targetWidth = max(1, (width * scale).roundToInt())
             val targetHeight = max(1, (height * scale).roundToInt())
-            // WIC's converter treats a gray format and 32bppBGRA as different
-            // gammas and darkens every mid gray on the way, 0x89 comes out as
-            // 0x40. So a gray image stays in 8bppGray, where it keeps its
-            // values, and is spread to BGRA below.
-            val gray = pixelFormat(frame)?.let(::isGray) == true
-            var source = if (gray) convert(frame, PIXEL_FORMAT_8BPP_GRAY) ?: return null else frame
+            var source = frame
             if (targetWidth != width || targetHeight != height) {
                 val scaler = out { vtable(PTR).invokeExact(method(factory, FACTORY_CREATE_BITMAP_SCALER), factory, it) as Int }
                     ?: return failed("CreateBitmapScaler")
@@ -171,16 +166,14 @@ internal object WicDecoder {
                 source = scaler
             }
 
-            val bytesPerPixel = if (gray) 1 else 4
-            val converter = convert(source, if (gray) PIXEL_FORMAT_8BPP_GRAY else PIXEL_FORMAT_32BPP_BGRA) ?: return null
-            val stride = targetWidth * bytesPerPixel
+            val converter = convert(source, PIXEL_FORMAT_32BPP_BGRA) ?: return null
+            val stride = targetWidth * 4
             val buffer = arena.allocate(stride.toLong() * targetHeight)
             val copied = vtable(PTR_INT_INT_PTR).invokeExact(
                 method(converter, SOURCE_COPY_PIXELS), converter, MemorySegment.NULL, stride, buffer.byteSize().toInt(), buffer,
             ) as Int
             succeeded(copied, "CopyPixels") ?: return null
-            val pixels = buffer.toArray(ValueLayout.JAVA_BYTE)
-            return Pixels(targetWidth, targetHeight, if (gray) grayToBgra(pixels) else pixels)
+            return Pixels(targetWidth, targetHeight, buffer.toArray(ValueLayout.JAVA_BYTE))
         }
 
         /** A converter from [source] to the pixel format [format], held, or null when WIC has none. */
@@ -290,22 +283,6 @@ internal object WicDecoder {
 
     private fun hex(hr: Int): String = Integer.toHexString(hr)
 
-    /** Whether [format] is one of WIC's integer gray formats, from black and white to 16 bits. */
-    private fun isGray(format: String): Boolean =
-        format.startsWith(WIC_FORMAT_PREFIX) && format.takeLast(2) in GRAY_FORMAT_IDS
-
-    /** 8-bit gray, one byte a pixel, as opaque BGRA. */
-    private fun grayToBgra(gray: ByteArray): ByteArray {
-        val bgra = ByteArray(gray.size * 4)
-        for (i in gray.indices) {
-            bgra[i * 4] = gray[i]
-            bgra[i * 4 + 1] = gray[i]
-            bgra[i * 4 + 2] = gray[i]
-            bgra[i * 4 + 3] = 0xFF.toByte()
-        }
-        return bgra
-    }
-
     // ── ole32 ───────────────────────────────────────────────────────────────
 
     private val EXPORTS: List<Triple<String, MemoryLayout?, List<MemoryLayout>>> = listOf(
@@ -381,11 +358,4 @@ internal object WicDecoder {
     private const val CLSID_WIC_IMAGING_FACTORY = "cacaf262-9370-4615-a13b-9f5539da4c0a"
     private const val IID_WIC_IMAGING_FACTORY = "ec5ec8a9-c395-4314-9c77-54d7a935ff70"
     private const val PIXEL_FORMAT_32BPP_BGRA = "6fddc324-4e03-4bfe-b185-3d77768dc90f"
-    private const val PIXEL_FORMAT_8BPP_GRAY = "6fddc324-4e03-4bfe-b185-3d77768dc908"
-
-    /** WIC's native pixel formats share their GUID up to the last byte. */
-    private const val WIC_FORMAT_PREFIX = "6fddc324-4e03-4bfe-b185-3d77768dc9"
-
-    /** The last byte of BlackWhite, 2bppGray, 4bppGray, 8bppGray and 16bppGray. */
-    private val GRAY_FORMAT_IDS = setOf("05", "06", "07", "08", "0b")
 }
