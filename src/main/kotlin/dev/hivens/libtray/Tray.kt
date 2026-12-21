@@ -73,8 +73,9 @@ public interface Tray : AutoCloseable {
      *
      * - Linux: the tray host reads the bytes from a file and decodes them
      *   with its own image loader, Qt on Plasma and Quickshell, gdk-pixbuf
-     *   on GNOME. Those read PNG, JPEG, GIF, BMP, WebP and SVG, and usually
-     *   more.
+     *   on GNOME. Those read PNG, JPEG, GIF and BMP, and WebP and SVG where
+     *   the host has the plugins installed: qt6-imageformats and qt6-svg for
+     *   Qt, webp-pixbuf-loader and librsvg for gdk-pixbuf.
      * - Windows: WIC decodes PNG, JPEG, GIF, BMP, ICO and TIFF, and scales
      *   an icon larger than 256 pixels down to fit. An icon that would
      *   decode to more than 4096x4096 pixels is refused before it is

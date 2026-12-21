@@ -101,11 +101,11 @@ libtray decodes no icons itself. Each platform does, with its own decoder,
 so the formats are the platform's and a tray never loads AWT into the
 process. PNG works everywhere.
 
-| Platform | Decoded by    | Notes                                                                                                                                                                                                                                                                                |
-|----------|---------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Linux    | the tray host | The icon is written to a file under `XDG_RUNTIME_DIR`, readable by the user alone, and its absolute path published as `IconName`. Plasma, the GNOME AppIndicator extension and Quickshell read PNG, JPEG, GIF, BMP, WebP and SVG. A host that reads only `IconPixmap` shows no icon. |
-| Windows  | WIC           | PNG, JPEG, GIF, BMP, ICO and TIFF. Larger than 256 pixels is scaled down to fit, past 4096x4096 is refused before it is decoded. An embedded ICC profile is not applied.                                                                                                             |
-| macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                 |
+| Platform | Decoded by    | Notes                                                                                                                                                                                                                                                                                                                                                                                                             |
+|----------|---------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Linux    | the tray host | The icon is written to a file under `XDG_RUNTIME_DIR`, readable by the user alone, and its absolute path published as `IconName`. Plasma, the GNOME AppIndicator extension and Quickshell read PNG, JPEG, GIF and BMP, and WebP and SVG with the host's plugins for them (qt6-imageformats and qt6-svg for Qt, webp-pixbuf-loader and librsvg for gdk-pixbuf). A host that reads only `IconPixmap` shows no icon. |
+| Windows  | WIC           | PNG, JPEG, GIF, BMP, ICO and TIFF. Larger than 256 pixels is scaled down to fit, past 4096x4096 is refused before it is decoded. An embedded ICC profile is not applied.                                                                                                                                                                                                                                          |
+| macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                                                                                                                                              |
 
 In a container, share the host's runtime directory and set the variable, for
 example `podman run -v "$XDG_RUNTIME_DIR:$XDG_RUNTIME_DIR" -e XDG_RUNTIME_DIR`.
@@ -247,7 +247,9 @@ Behaviour that changed under existing calls:
   missing icon image. A host that reads only the `IconPixmap` property shows no
   icon.
 - On Linux, JPEG, GIF and BMP keep working through the host's decoder, and
-  SVG and WebP now work as well.
+  SVG and WebP now work as well where the host has their plugins.
+- On Linux and Windows, a grayscale PNG shows the gray levels it stores, where
+  it used to be shown lighter.
 - On Windows, ICO and TIFF now work, and a JPEG with an embedded ICC profile
   shows its colours as stored, without the profile applied.
 - On macOS a large icon reaches `NSImage` as it is, where libtray scaled it to
