@@ -3,16 +3,15 @@ package dev.hivens.libtray.linux
 import org.slf4j.Logger
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Hands icon bytes to the tray host as a file, which it reads and decodes
@@ -31,61 +30,110 @@ import java.util.concurrent.ConcurrentHashMap
  * Files are named after the SHA-256 of their contents, so setting the same
  * icon again writes nothing, two trays with the same icon share one file, and
  * two different icons never collide on one name. A host caches what it loaded
- * by that name, which is safe because a name never changes its contents. They
- * live until the process exits: a host reads the file whenever it redraws, on
- * its own schedule, and may still hold the previous name after a setIcon.
+ * by that name, which is safe because a name never changes its contents: a
+ * file is written under another name and renamed into place, so a host never
+ * reads one half written.
+ *
+ * The tmpfs is memory, and the session's sockets live there too, so a file
+ * goes once no tray shows it any more. Not at once: a host reads the file on
+ * its own schedule and may still hold the previous name after a setIcon, so a
+ * file no tray uses stays for [RETIRED_GRACE]. What is left goes when the
+ * process exits.
  *
  * A process that is killed, or crashes, never gets to delete them. So each
  * process holds a lock on a file in its directory for as long as it runs, and
  * removes the directories of the others whose lock it can take, since the
- * kernel releases a lock when its owner dies. A PID in the name would not do:
- * two instances of a Flatpak app share the directory they live in, but each has
- * a PID namespace of its own.
+ * kernel releases a lock when its owner dies. Two instances of a Flatpak app
+ * share the directory their files live in, but each has a PID namespace of its
+ * own, so the lock tells whether a directory's process runs. The PID in a
+ * directory's name only keeps this process away from its own directories,
+ * whichever copy of this class made them: closing any channel to a lock file
+ * drops every lock the process holds on it.
  */
 internal class IconFiles(
     private val log: Logger,
     private val containerMarkers: List<Path> = CONTAINER_MARKERS,
+    private val clock: () -> Instant = Instant::now,
     private val environment: (String) -> String? = System::getenv,
 ) {
 
-    /** Content hash to the file holding those bytes. */
-    private val written = ConcurrentHashMap<String, Path>()
+    /** A file holding one icon, with how many trays show it and since when it is unused. */
+    private class Entry(val path: Path) {
+        var users = 0
+        var unusedSince: Instant? = null
+    }
 
-    @Volatile private var directory: Path? = null
-    @Volatile private var unusable = false
+    /** Content hash to its file. Guarded by this object. */
+    private val entries = HashMap<String, Entry>()
+
+    private var directory: Path? = null
+    private var unusable = false
 
     /** Holds the lock on [directory]'s [LOCK_FILE] while this process runs. Never closed. */
-    @Volatile private var lockChannel: FileChannel? = null
+    private var lockChannel: FileChannel? = null
 
     /** The directory the files go to, or null when it could not be made. */
+    @Synchronized
     fun directory(): Path? = directoryOrNull()
 
     /**
-     * A file holding [bytes], or null when it could not be written, in which
-     * case the caller keeps the icon it has. Safe to call from any thread.
+     * A file holding [bytes] for a tray to show, or null when it could not be
+     * written, in which case the caller keeps the icon it has. The file stays
+     * until every caller that got it has passed it to [release]. Safe to call
+     * from any thread.
      */
-    fun fileFor(bytes: ByteArray): Path? {
+    @Synchronized
+    fun acquire(bytes: ByteArray): Path? {
+        removeRetired()
         val digest = sha256(bytes)
         // Something like systemd-tmpfiles may have cleaned it up since.
-        written[digest]?.let { if (Files.exists(it)) return it }
+        val known = entries[digest]?.takeIf { Files.exists(it.path) }
+        val entry = known ?: write(digest, bytes)?.let { Entry(it) }?.also { entries[digest] = it } ?: return null
+        entry.users++
+        entry.unusedSince = null
+        return entry.path
+    }
+
+    /** A tray no longer shows [file], which [acquire] gave it. */
+    @Synchronized
+    fun release(file: Path) {
+        val entry = entries.values.firstOrNull { it.path == file } ?: return
+        if (entry.users > 0) entry.users--
+        if (entry.users == 0) entry.unusedSince = clock()
+        removeRetired()
+    }
+
+    /** Write [bytes] to the file for [digest], or null after logging why not. */
+    private fun write(digest: String, bytes: ByteArray): Path? {
         val directory = directoryOrNull() ?: return null
-        return runCatching {
-            val file = directory.resolve("icon-$digest${extensionOf(bytes)}")
-            try {
-                Files.write(file, bytes, StandardOpenOption.CREATE_NEW)
-                runCatching { Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------")) }
-                file.toFile().deleteOnExit()
-            } catch (_: FileAlreadyExistsException) {
-                // Another thread or tray wrote this icon already, and the name is its content hash.
-            }
-            file.also { written[digest] = it }
-        }.getOrElse {
-            log.warn("Could not write the tray icon file: {}", it.message)
+        val file = directory.resolve("icon-$digest${extensionOf(bytes)}")
+        var partial: Path? = null
+        return try {
+            partial = Files.createTempFile(directory, ".icon-", ".partial")
+            Files.write(partial, bytes)
+            runCatching { Files.setPosixFilePermissions(partial, PosixFilePermissions.fromString("rw-------")) }
+            Files.move(partial, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            file
+        } catch (e: Exception) {
+            partial?.let { runCatching { Files.deleteIfExists(it) } }
+            log.warn("Could not write the tray icon file: {}", e.message)
             null
         }
     }
 
-    @Synchronized
+    /** Delete the files no tray has used for [RETIRED_GRACE]. */
+    private fun removeRetired() {
+        val now = clock()
+        val retired = entries.entries.filter { (_, entry) ->
+            val since = entry.unusedSince
+            entry.users == 0 && since != null && Duration.between(since, now) >= RETIRED_GRACE
+        }
+        for ((digest, entry) in retired) {
+            runCatching { Files.deleteIfExists(entry.path) }
+            entries.remove(digest)
+        }
+    }
+
     private fun directoryOrNull(): Path? {
         directory?.let { if (Files.isDirectory(it)) return it }
         if (unusable) return null
@@ -96,7 +144,10 @@ internal class IconFiles(
                 unusable = true
                 null
             }
-            ?.also { directory = it }
+            ?.also {
+                directory = it
+                entries.clear()
+            }
     }
 
     /**
@@ -145,20 +196,20 @@ internal class IconFiles(
     }
 
     private fun createDirectory(parent: Path): Path {
+        val prefix = "$PREFIX${ProcessHandle.current().pid()}-"
         // Some filesystems refuse the attribute instead of ignoring it.
-        val created = runCatching { Files.createTempDirectory(parent, PREFIX, ownerOnlyDirectory) }
-            .getOrElse { Files.createTempDirectory(parent, PREFIX) }
-        created.toFile().deleteOnExit()
+        val created = runCatching { Files.createTempDirectory(parent, prefix, ownerOnlyDirectory) }
+            .getOrElse { Files.createTempDirectory(parent, prefix) }
+        // One hook for the directory and whatever is in it at exit, where a
+        // deleteOnExit per file would keep every icon's path until then.
+        Runtime.getRuntime().addShutdownHook(Thread({ deleteTree(created) }, "libtray-icon-files"))
         // Without the lock the icons still work. Where the filesystem refuses
         // locks, the others cannot take this one either and leave it alone.
         runCatching {
-            val lockFile = created.resolve(LOCK_FILE)
-            val channel = FileChannel.open(lockFile, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            lockFile.toFile().deleteOnExit()
+            val channel = FileChannel.open(created.resolve(LOCK_FILE), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             channel.lock()
             lockChannel?.let { old -> runCatching { old.close() } }
             lockChannel = channel
-            lockedHere.add(created)
             removeAbandoned(parent, created)
         }.onFailure { log.debug("Could not lock {}, icons left by dead processes stay", created, it) }
         return created
@@ -170,11 +221,15 @@ internal class IconFiles(
      */
     private fun removeAbandoned(parent: Path, own: Path) {
         val owner = runCatching { Files.getOwner(own) }.getOrNull() ?: return
+        val ownPrefix = "$PREFIX${ProcessHandle.current().pid()}-"
         val candidates = runCatching {
             Files.newDirectoryStream(parent, "$PREFIX*").use { stream -> stream.toList() }
         }.getOrDefault(emptyList())
         for (dir in candidates) {
-            if (dir == own || dir in lockedHere) continue
+            // This process's own, from this copy of the class or another one,
+            // or another process's with the same PID in another namespace,
+            // which is only left behind.
+            if (dir.fileName.toString().startsWith(ownPrefix)) continue
             if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) continue
             if (runCatching { Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS) }.getOrNull() != owner) continue
             if (isAbandoned(dir)) {
@@ -185,16 +240,18 @@ internal class IconFiles(
     }
 
     /**
-     * Whether nobody holds the lock in [dir]. One without a lock file may be
-     * a moment old, made by a process that has not locked it yet, so it only
-     * counts once it is older than [UNLOCKED_GRACE].
+     * Whether nobody holds the lock in [dir]. A directory younger than
+     * [UNLOCKED_GRACE] never counts, as its process may have made the lock
+     * file and not locked it yet.
      */
     private fun isAbandoned(dir: Path): Boolean {
         val lockFile = dir.resolve(LOCK_FILE)
-        if (!Files.exists(lockFile, LinkOption.NOFOLLOW_LINKS)) {
-            val modified = runCatching { Files.getLastModifiedTime(dir).toInstant() }.getOrNull() ?: return false
-            return Duration.between(modified, Instant.now()) > UNLOCKED_GRACE
-        }
+        val made = runCatching { Files.getLastModifiedTime(dir, LinkOption.NOFOLLOW_LINKS).toInstant() }.getOrNull()
+            ?: return false
+        val lockMade = runCatching { Files.getLastModifiedTime(lockFile, LinkOption.NOFOLLOW_LINKS).toInstant() }.getOrNull()
+        val newest = if (lockMade != null && lockMade > made) lockMade else made
+        if (Duration.between(newest, clock()) < UNLOCKED_GRACE) return false
+        if (lockMade == null) return true
         return runCatching {
             FileChannel.open(lockFile, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { channel ->
                 val lock = try {
@@ -227,15 +284,11 @@ internal class IconFiles(
         /** The file whose lock tells that the process owning a directory still runs. */
         internal const val LOCK_FILE = ".lock"
 
-        /** How old a directory without a lock file has to be before it counts as abandoned. */
+        /** How old a directory has to be before another process may take it for abandoned. */
         private val UNLOCKED_GRACE: Duration = Duration.ofMinutes(1)
 
-        /**
-         * Directories this process has locked. Closing any channel to a file
-         * drops every lock the process holds on it, so this process never
-         * opens a lock file of its own to test it.
-         */
-        private val lockedHere: MutableSet<Path> = ConcurrentHashMap.newKeySet()
+        /** How long a file no tray shows stays for a host that still has its name. */
+        internal val RETIRED_GRACE: Duration = Duration.ofSeconds(30)
 
         private val ownerOnlyDirectory =
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))

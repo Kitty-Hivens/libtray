@@ -15,7 +15,10 @@ has the details.
   The item publishes its absolute path as `IconName` and its directory as
   `IconThemePath`, and leaves `IconPixmap` empty. The host's image loader
   decides the formats: Qt on Plasma and Quickshell, gdk-pixbuf on GNOME, which
-  read PNG, JPEG, GIF, BMP, WebP and SVG among others. The files live in a
+  read PNG, JPEG, GIF and BMP, and WebP and SVG with their plugins installed.
+  A file no tray shows any more is deleted after 30 seconds, and one is
+  written under another name and renamed, so a host never reads one half
+  written. The files live in a
   directory of the process's own under `XDG_RUNTIME_DIR`, readable by the user
   alone, named by the SHA-256 of their contents and deleted on exit. A process
   that is killed leaves them behind, and the next one removes them, telling

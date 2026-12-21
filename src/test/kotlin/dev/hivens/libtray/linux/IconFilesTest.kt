@@ -26,12 +26,29 @@ class IconFilesTest {
 
     private val log = LoggerFactory.getLogger("libtray.test")
 
+    /** What the clock of [icons] reads, moved forward by the tests that wait. */
+    private var now: Instant = Instant.now()
+
     private fun icons(vararg environment: Pair<String, String>): IconFiles {
         val values = mapOf("XDG_RUNTIME_DIR" to runtimeDir.toString()) + environment
-        return IconFiles(log) { values[it] }
+        return IconFiles(log, clock = { now }) { values[it] }
     }
 
-    private fun IconFiles.file(bytes: ByteArray): Path = fileFor(bytes) ?: error("no file was written")
+    private fun IconFiles.file(bytes: ByteArray): Path = acquire(bytes) ?: error("no file was written")
+
+    /** The icon files in [dir], without the lock file. */
+    private fun iconsIn(dir: Path): List<String> =
+        Files.list(dir).use { files -> files.map { it.fileName.toString() }.filter { it != IconFiles.LOCK_FILE }.toList() }
+
+    /** A directory another process left, with a lock file nobody holds, made [ageSeconds] ago. */
+    private fun leftBehind(name: String, ageSeconds: Long): Path {
+        val dir = Files.createDirectory(runtimeDir.resolve(name))
+        Files.write(dir.resolve("icon-x.png"), png)
+        val made = FileTime.from(Instant.now().minusSeconds(ageSeconds))
+        Files.setLastModifiedTime(Files.createFile(dir.resolve(IconFiles.LOCK_FILE)), made)
+        Files.setLastModifiedTime(dir, made)
+        return dir
+    }
 
     private val png = byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 7, 7, 7)
 
@@ -49,7 +66,8 @@ class IconFilesTest {
         val first = icons.file(png)
         icons.file(png) shouldBe first
         first.fileName.toString() shouldEndWith ".png"
-        Files.list(first.parent).use { files -> files.filter { it.fileName.toString() != IconFiles.LOCK_FILE }.toList() }.size shouldBe 1
+        // Written under another name and renamed, and nothing of that is left.
+        iconsIn(first.parent) shouldBe listOf(first.fileName.toString())
     }
 
     @Test
@@ -109,13 +127,15 @@ class IconFilesTest {
 
     @Test
     fun `a directory left by a process that is gone is removed, one whose process runs is not`() {
-        // A process killed with SIGKILL never runs its deleteOnExit hooks.
+        // A process killed with SIGKILL never runs its shutdown hooks.
         val holder = ProcessBuilder(
             Path.of(System.getProperty("java.home"), "bin", "java").toString(),
             "-cp", System.getProperty("java.class.path"), "dev.hivens.libtray.linux.IconFilesHolderKt", runtimeDir.toString(),
         ).redirectErrorStream(true).start()
         try {
             val leftBehind = Path.of(holder.inputStream.bufferedReader().readLine() ?: error("the holder printed nothing")).parent
+            // Past the grace a young directory gets, so only the lock decides.
+            now = Instant.now().plusSeconds(120)
 
             // Running: its lock is held, so another process leaves the directory alone.
             icons().file(png)
@@ -133,18 +153,69 @@ class IconFilesTest {
     }
 
     @Test
-    fun `a directory without a lock is only removed once it is older than a moment`() {
-        // What a process leaves that died between making its directory and locking it,
-        // or is about to lock it right now.
-        val fresh = Files.createDirectory(runtimeDir.resolve("libtray-icons-fresh"))
-        val old = Files.createDirectory(runtimeDir.resolve("libtray-icons-old"))
-        Files.write(old.resolve("icon-x.png"), png)
-        Files.setLastModifiedTime(old, FileTime.from(Instant.now().minusSeconds(3_600)))
+    fun `a directory is only taken for abandoned once it is older than a moment`() {
+        // A process between making its lock file and locking it looks like a dead one.
+        val starting = leftBehind("libtray-icons-1-starting", ageSeconds = 0)
+        val withoutLock = Files.createDirectory(runtimeDir.resolve("libtray-icons-2-nolock"))
+        val old = leftBehind("libtray-icons-3-old", ageSeconds = 3_600)
 
         icons().file(png)
 
-        Files.exists(fresh) shouldBe true
+        Files.exists(starting) shouldBe true
+        Files.exists(withoutLock) shouldBe true
         Files.exists(old) shouldBe false
+
+        now = Instant.now().plusSeconds(120)
+        icons().file(png)
+        Files.exists(starting) shouldBe false
+        Files.exists(withoutLock) shouldBe false
+    }
+
+    @Test
+    fun `this process's own directories are never taken for abandoned`() {
+        // As another copy of this class, loaded by another class loader, made it.
+        // Testing its lock would close a channel to it and drop this process's lock.
+        val own = leftBehind("libtray-icons-${ProcessHandle.current().pid()}-other", ageSeconds = 3_600)
+        now = Instant.now().plusSeconds(120)
+        icons().file(png)
+        Files.exists(own) shouldBe true
+    }
+
+    @Test
+    fun `a file no tray shows any more goes after a grace, one still shown stays`() {
+        val icons = icons()
+        val shared = icons.file(png)
+        icons.file(png) shouldBe shared  // two trays with the same icon
+        val other = icons.file(byteArrayOf(1, 2, 3))
+
+        icons.release(other)
+        icons.release(shared)
+        // Within the grace a host that still has the name can read it.
+        now = now.plus(IconFiles.RETIRED_GRACE).minusSeconds(1)
+        icons.file(byteArrayOf(4))
+        Files.exists(other) shouldBe true
+
+        now = now.plusSeconds(2)
+        icons.file(byteArrayOf(5))
+        Files.exists(other) shouldBe false
+        // The second tray still shows it.
+        Files.exists(shared) shouldBe true
+
+        icons.release(shared)
+        now = now.plus(IconFiles.RETIRED_GRACE).plusSeconds(1)
+        icons.file(byteArrayOf(6))
+        Files.exists(shared) shouldBe false
+    }
+
+    @Test
+    fun `an icon set again before its grace runs out is kept`() {
+        val icons = icons()
+        val file = icons.file(png)
+        icons.release(file)
+        icons.file(png) shouldBe file
+        now = now.plus(IconFiles.RETIRED_GRACE).plusSeconds(1)
+        icons.file(byteArrayOf(7))
+        Files.exists(file) shouldBe true
     }
 
     @Test

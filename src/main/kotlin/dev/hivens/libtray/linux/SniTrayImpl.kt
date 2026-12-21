@@ -117,7 +117,7 @@ internal class SniTrayImpl internal constructor(
      * The file the host reads the icon from, published as `IconName` with its
      * directory as `IconThemePath`, or null when none could be written.
      */
-    @Volatile private var iconFile: Path? = iconFiles.fileFor(initial.iconBytes).also {
+    @Volatile private var iconFile: Path? = iconFiles.acquire(initial.iconBytes).also {
         if (it == null) log.warn("The initial tray icon ({} bytes) could not be written, the tray has none", initial.iconBytes.size)
     }
     @Volatile private var tooltip: String = initial.tooltip ?: ""
@@ -134,6 +134,9 @@ internal class SniTrayImpl internal constructor(
      * revision. Never taken while [nativeLock] is held.
      */
     private val menuLock = Any()
+
+    /** Makes swapping [iconFile] and releasing the old one one step, against a setIcon or close() racing it. */
+    private val iconLock = Any()
     private val layoutRevision = AtomicInteger(0)
     private val open = AtomicBoolean(true)
 
@@ -257,7 +260,15 @@ internal class SniTrayImpl internal constructor(
             return false
         }
         // Logged by IconFiles when it fails.
-        iconFile = iconFiles.fileFor(iconBytes) ?: return false
+        val file = iconFiles.acquire(iconBytes) ?: return false
+        val previous = synchronized(iconLock) {
+            if (!open.get()) {
+                iconFiles.release(file)
+                return false
+            }
+            iconFile.also { iconFile = file }
+        }
+        previous?.let(iconFiles::release)
         return signalling("setIcon") { emitSignal("NewIcon") }
     }
 
@@ -319,6 +330,9 @@ internal class SniTrayImpl internal constructor(
     override fun close() {
         if (!open.compareAndSet(true, false)) return
         events.close()
+        // The host may still draw it until it notices the item is gone, which
+        // the grace before a released file is deleted covers.
+        synchronized(iconLock) { iconFile }?.let(iconFiles::release)
         // dispatchLoop checks open.get() and exits within its next poll
         // (~POLL_TIMEOUT_MS). Don't hard-interrupt — that could leave the
         // connection in a weird half-closed state with the watcher still

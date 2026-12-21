@@ -10,7 +10,7 @@ import org.slf4j.LoggerFactory
 fun main(args: Array<String>) {
     val runtimeDir = args.single()
     val icons = IconFiles(LoggerFactory.getLogger("libtray.test.holder")) { if (it == "XDG_RUNTIME_DIR") runtimeDir else null }
-    val file = icons.fileFor(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 9))
+    val file = icons.acquire(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 9))
         ?: error("no file was written")
     println(file)
     System.out.flush()
