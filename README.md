@@ -83,7 +83,7 @@ nixpkgs, it takes the copy the desktop already has open. When that finds
 nothing, `Tray.create` returns null and the log says so. Then pass the path,
 `-Ddev.hivens.libdbus=/nix/store/...-dbus-<version>-lib/lib/libdbus-1.so.3`,
 or the directory in `java.library.path`. On the module path, grant native
-access to `dev.hivens.solibfinder` too.
+access to `solibfinder` too, the automatic module name of its jar.
 
 **GraalVM native image.** The jar ships its reachability metadata in
 `META-INF/native-image/dev.hivens/libtray/`, which `native-image` picks up
