@@ -4,6 +4,9 @@
 kotlin = "2.5.0"
 slf4j  = "2.0.20"
 
+# Finds libdbus where dlopen by name does not, as on NixOS.
+solibfinder = "0.1.0"
+
 # Java 22 is the floor: that's where `java.lang.foreign` (Project Panama)
 # was finalized as JEP 454. Earlier LTSes (17, 21) still have FFM in
 # preview requiring `--enable-preview`, which a library shouldn't impose
@@ -23,6 +26,7 @@ mavenPublish = "0.37.0"
 [libraries]
 slf4j-api    = { group = "org.slf4j", name = "slf4j-api",    version.ref = "slf4j" }
 slf4j-simple = { group = "org.slf4j", name = "slf4j-simple", version.ref = "slf4j" }
+solibfinder  = { group = "dev.hivens", name = "solibfinder", version.ref = "solibfinder" }
 
 junit-jupiter           = { group = "org.junit.jupiter", name = "junit-jupiter",           version.ref = "junit" }
 junit-platform-launcher = { group = "org.junit.platform", name = "junit-platform-launcher" }

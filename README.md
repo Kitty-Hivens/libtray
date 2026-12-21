@@ -76,6 +76,15 @@ Requires JDK 22+ (Project Panama). Caller must pass
 `--enable-native-access=ALL-UNNAMED` (or grant the library's module
 specifically) to permit the native calls.
 
+**NixOS.** On Linux libtray loads libdbus through
+[solibfinder](https://github.com/Kitty-Hivens/solibfinder), which also finds
+it where the dynamic linker does not by name: on NixOS, or under a JDK from
+nixpkgs, it takes the copy the desktop already has open. When that finds
+nothing, `Tray.create` returns null and the log says so. Then pass the path,
+`-Ddev.hivens.libdbus=/nix/store/...-dbus-<version>-lib/lib/libdbus-1.so.3`,
+or the directory in `java.library.path`. On the module path, grant native
+access to `dev.hivens.solibfinder` too.
+
 **GraalVM native image.** The jar ships its reachability metadata in
 `META-INF/native-image/dev.hivens/libtray/`, which `native-image` picks up
 from the classpath: every foreign call shape and upcall the three backends

@@ -39,6 +39,13 @@ has the details.
   reads gray as linear and lightened it on the way to sRGB, so mid grays were
   shown too light, 0x40 as 0x89.
 
+### Fixed
+- Linux: a plain jar or a jlinked runtime on NixOS, or any JDK from nixpkgs,
+  found no libdbus and got no tray, as the dynamic linker there knows no
+  system library by name. libdbus is now loaded through solibfinder, which
+  also looks at `-Ddev.hivens.libdbus`, `java.library.path`,
+  `NIX_LD_LIBRARY_PATH` and the copy other processes of the session have open.
+
 ### Removed
 - `TrayBuilder.maxIconSize` and `TrayBuilder.subsampleOversizedIcons`, with
   their `Builder` setters. They only steered the Java decoder.
