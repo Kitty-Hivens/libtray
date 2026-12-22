@@ -5,7 +5,7 @@ kotlin = "2.5.0"
 slf4j  = "2.0.20"
 
 # Finds libdbus where dlopen by name does not, as on NixOS.
-solibfinder = "0.1.0"
+solibfinder = "0.1.1"
 
 # Java 22 is the floor: that's where `java.lang.foreign` (Project Panama)
 # was finalized as JEP 454. Earlier LTSes (17, 21) still have FFM in
