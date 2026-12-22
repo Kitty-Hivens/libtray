@@ -1,10 +1,11 @@
 package dev.hivens.libtray.linux
 
+import dev.hivens.solibfinder.SoLibFinder
+import dev.hivens.solibfinder.SystemLibrary
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.MemorySegment
-import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 import java.util.concurrent.LinkedBlockingQueue
@@ -113,7 +114,7 @@ internal class DBusTestClient : AutoCloseable {
     // destination. Lazy, so the native check, which uses this client too, never
     // needs metadata for it.
     private val setDestination: MethodHandle by lazy {
-        val symbol = SymbolLookup.libraryLookup("libdbus-1.so.3", bindings.arena)
+        val symbol = checkNotNull(SoLibFinder.open(SystemLibrary.DBUS, bindings.arena)) { "libdbus not found" }
             .find("dbus_message_set_destination").orElseThrow()
         Linker.nativeLinker().downcallHandle(
             symbol, FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
