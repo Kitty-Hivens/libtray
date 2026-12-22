@@ -46,7 +46,7 @@ import kotlin.math.sign
  *   3. Build the `NSStatusItem` via `[[NSStatusBar systemStatusBar]
  *      statusItemWithLength:NSSquareStatusItemLength]`. Retain it
  *      so it lives past the autorelease pool.
- *   4. Install initial icon (bytes → NSData → NSImage → button.image)
+ *   4. Install initial icon (bytes -> NSData -> NSImage -> button.image)
  *      and tooltip (button.toolTip).
  *   5. One NSMenu kept for the tray and updated in place on every
  *      [setMenu], an NSMenuItem per [MenuItemKey], with target-action wired
@@ -175,8 +175,8 @@ internal class AppKitTrayImpl private constructor(
         // title gets overwritten visually by setImage if the image
         // does succeed; otherwise it stays as the visible fallback.
         applyTitleFallback("●")
-        // The builder's array, which the caller may change once create() returns.
-        showIcon(initial.iconBytes.copyOf())
+        // On the main thread, so the image is made before create() returns.
+        showIcon(initial.iconBytes)
         initial.tooltip?.takeIf { it.isNotEmpty() }?.let { applyTooltip(it) }
         initial.menu?.snapshot()?.let { applyMenu(it) }
     }
@@ -326,7 +326,7 @@ internal class AppKitTrayImpl private constructor(
     // ── Internals: AppKit operations ─────────────────────────────────────
 
     /**
-     * Icon bytes → NSImage → install on the status item's button, on the main
+     * Icon bytes -> NSImage -> install on the status item's button, on the main
      * queue. `[NSImage initWithData:]` decodes any format ImageIO.framework
      * reads, the system's own decoder, so libtray decodes nothing. The button
      * scales an image larger than the status bar down to fit, see
@@ -378,15 +378,9 @@ internal class AppKitTrayImpl private constructor(
         }
 
     /**
-     * Set a text title on the status button as a visible fallback —
-     * if image decoding fails silently and we have no icon, at least
-     * SOMETHING shows up in the menu bar instead of an invisible
-     * zero-width entry.
-     */
-    /**
      * Set the status button's title directly. The caller must already be on the
-     * Cocoa main queue (e.g. inside [showIcon]'s marshaled block); use
-     * [applyTitleFallback] from anywhere else.
+     * Cocoa main queue, as [showIcon]'s block is. [applyTitleFallback] is for
+     * anywhere else.
      */
     private fun setButtonTitle(text: String) {
         runCatching {
@@ -397,6 +391,11 @@ internal class AppKitTrayImpl private constructor(
         }
     }
 
+    /**
+     * Set a text title on the status button as a visible fallback, so that if
+     * the image fails silently, something shows in the menu bar instead of an
+     * invisible zero-width entry.
+     */
     private fun applyTitleFallback(text: String) {
         runOnMainQueue { autoreleasepool { setButtonTitle(text) } }
     }
