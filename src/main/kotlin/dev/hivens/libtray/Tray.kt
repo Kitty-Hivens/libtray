@@ -83,6 +83,12 @@ public interface Tray : AutoCloseable {
      * - macOS: `NSImage` decodes, which also takes ICNS, HEIC and PDF, and
      *   the status bar shrinks a large icon to fit.
      *
+     * Only Windows refuses an icon for its size, since only there is the
+     * decoder in this process and under libtray's control. On Linux and macOS
+     * the host's loader or `NSImage` decides what it takes, so bytes from an
+     * untrusted source, such as somebody's avatar, are worth a size check
+     * before they get here.
+     *
      * Bytes that do not decode leave the current icon in place on Windows,
      * which returns false. macOS decodes on the main thread, shows a text
      * placeholder instead, and can still return true. A Linux host decodes on

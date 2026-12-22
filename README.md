@@ -116,17 +116,25 @@ process. PNG works everywhere.
 | Windows  | WIC           | PNG, JPEG, GIF, BMP, ICO and TIFF. Larger than 256 pixels is scaled down to fit, past 4096x4096 is refused before it is decoded. An embedded ICC profile is not applied.                                                                                                                                                                                                                                          |
 | macOS    | `NSImage`     | Also ICNS, HEIC and PDF. The status button scales a large icon down to the menu bar.                                                                                                                                                                                                                                                                                                                              |
 
+Only Windows refuses an icon for its size, past 4096x4096 pixels, since only
+there the decoder runs in this process. On Linux and macOS the tray host's
+loader or `NSImage` decides what it takes, so check the size of icons from an
+untrusted source, such as avatars, before handing them over.
+
 In a container, share the host's runtime directory and set the variable, for
 example `podman run -v "$XDG_RUNTIME_DIR:$XDG_RUNTIME_DIR" -e XDG_RUNTIME_DIR`.
 Without it the tray host gets paths to files only the container sees and
-shows no icon, which libtray logs as a warning. Distrobox and toolbox share
-it already, and Flatpak and Snap are handled.
+shows no icon. libtray logs a warning when a container sets no
+`XDG_RUNTIME_DIR` at all, and cannot tell when the variable is set but the
+directory is not shared. Distrobox and toolbox share it already, and Flatpak
+and Snap are handled.
 
-On Linux the icon files are named by the SHA-256 of their contents and
-deleted when the process exits. A process that is killed leaves them behind,
-and the next libtray process removes them. Inside Flatpak they go to
-`$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, the part of the runtime directory the
-host can see.
+On Linux the icon files are named by the SHA-256 of their contents. One no
+tray shows any more is deleted at the first icon change at least 30 seconds
+later, and the rest when the process exits. A process that is killed leaves
+them behind, and the next libtray process removes them. Inside Flatpak they
+go to `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, the part of the runtime directory
+the host can see.
 </details>
 
 <details>
@@ -263,6 +271,8 @@ Behaviour that changed under existing calls:
   shows its colours as stored, without the profile applied.
 - On macOS a large icon reaches `NSImage` as it is, where libtray scaled it to
   256 pixels first, and the status button scales it to the menu bar.
+- On Linux and macOS an icon past 4096x4096 pixels is no longer refused. The
+  tray host or `NSImage` decodes whatever it is given.
 
 ### From 0.3.0
 

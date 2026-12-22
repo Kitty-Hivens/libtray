@@ -16,17 +16,17 @@ has the details.
   `IconThemePath`, and leaves `IconPixmap` empty. The host's image loader
   decides the formats: Qt on Plasma and Quickshell, gdk-pixbuf on GNOME, which
   read PNG, JPEG, GIF and BMP, and WebP and SVG with their plugins installed.
-  A file no tray shows any more is deleted after 30 seconds, and one is
-  written under another name and renamed, so a host never reads one half
-  written. The files live in a
+  A file no tray shows any more is deleted at the first icon change at least
+  30 seconds later, and one is written under another name and renamed, so a
+  host never reads one half written. The files live in a
   directory of the process's own under `XDG_RUNTIME_DIR`, readable by the user
   alone, named by the SHA-256 of their contents and deleted on exit. A process
   that is killed leaves them behind, and the next one removes them, telling
   from a file lock that their owner is gone. Inside Flatpak they go to
   `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, which the host sees.
   A host that reads only `IconPixmap` shows no icon, and neither does a host
-  outside a container that does not share the runtime directory, which is
-  logged as a warning.
+  outside a container that does not share the runtime directory. A container
+  that sets no `XDG_RUNTIME_DIR` at all is logged as a warning.
 - Linux: `setIcon` returns true for any bytes once the file is written, since
   the host decodes them later. Bytes it cannot read show its missing icon image.
 - Windows: icons are decoded and scaled by WIC, which also reads ICO and TIFF
@@ -35,6 +35,9 @@ has the details.
   pixels is still refused before it is decoded.
 - macOS: the bytes go to `NSImage` as they are, and the status button scales an
   image larger than the menu bar down to fit.
+- Linux and macOS: an icon past 4096x4096 pixels is no longer refused, since
+  libtray no longer decodes it there. The host's loader or `NSImage` decides.
+  Windows, where WIC decodes in this process, still refuses one.
 - Linux and Windows: a grayscale PNG shows the gray levels it stores. The JDK
   reads gray as linear and lightened it on the way to sRGB, so mid grays were
   shown too light, 0x40 as 0x89.
