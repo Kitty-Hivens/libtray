@@ -64,8 +64,8 @@ internal object WicDecoder {
     /**
      * Decode [bytes], scaled down to fit [MAX_EDGE] with the aspect ratio kept,
      * or null when WIC does not read them or they are past [MAX_PIXELS], which
-     * is logged. From a multi-image format such as ICO the largest image is
-     * taken. Any thread.
+     * is logged. From a multi-image format such as ICO the largest image within
+     * [MAX_PIXELS] is taken. Any thread.
      */
     fun decode(bytes: ByteArray, log: Logger): Pixels? = withSession(log) { decode(bytes) }
 
@@ -73,8 +73,30 @@ internal object WicDecoder {
     internal fun pixelFormatOf(bytes: ByteArray, log: Logger): String? =
         withSession(log) { openFrame(bytes)?.let { pixelFormat(it) } }
 
-    /** Run [block] in a COM apartment and a [Session] that releases what it made. Null when that fails. */
+    /**
+     * Run [block] in a COM apartment and a [Session] that releases what it
+     * made. Null when that fails. A virtual thread hands the work to a
+     * platform thread: COM pairs CoInitializeEx with CoUninitialize per OS
+     * thread, and a virtual thread can move to another one between the two.
+     */
     private fun <T> withSession(log: Logger, block: Session.() -> T?): T? {
+        if (!Thread.currentThread().isVirtual) return inApartment(log, block)
+        var result: T? = null
+        val worker = Thread.ofPlatform().name("libtray-wic").start { result = inApartment(log, block) }
+        var interrupted = false
+        while (true) {
+            try {
+                worker.join()
+                break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+        return result
+    }
+
+    private fun <T> inApartment(log: Logger, block: Session.() -> T?): T? {
         val exports = bound ?: run {
             log.warn("ole32 is not loadable, so the icon cannot be decoded")
             return null
@@ -134,7 +156,7 @@ internal object WicDecoder {
                     method(factory, FACTORY_CREATE_DECODER_FROM_STREAM), factory, stream, MemorySegment.NULL, DECODE_CACHE_ON_DEMAND, it,
                 ) as Int
             } ?: run {
-                log.warn("WIC has no decoder for the icon ({} bytes), keeping the current one", bytes.size)
+                log.warn("WIC has no decoder for the icon ({} bytes), so it is not used", bytes.size)
                 return null
             }
             return largestFrame(decoder)
@@ -143,7 +165,11 @@ internal object WicDecoder {
         fun decode(bytes: ByteArray): Pixels? {
             val frame = openFrame(bytes) ?: return null
             val (width, height) = size(frame) ?: return failed("GetSize")
-            if (width <= 0 || height <= 0) return failed("GetSize")
+            if (width <= 0 || height <= 0) {
+                // A size past 2^31 reads as negative here.
+                log.warn("WIC reports the icon as {}x{}, which is no size it can have, so it is not used", width, height)
+                return null
+            }
             if (width.toLong() * height > MAX_PIXELS) {
                 log.warn(
                     "Tray icon is {}x{}, past the {} pixel budget, so it is not used. Pass a smaller icon.",
@@ -214,23 +240,34 @@ internal object WicDecoder {
             } ?: failed("CoCreateInstance(WICImagingFactory)")
         }
 
-        /** The frame with the most pixels, held. Most formats have one. */
+        /**
+         * The frame with the most pixels within [MAX_PIXELS], held, so an ICO
+         * whose largest image is too big still shows a smaller one. Where every
+         * frame is too big, the largest, for [decode] to refuse. Most formats
+         * have one frame.
+         */
         private fun largestFrame(decoder: MemorySegment): MemorySegment? {
             val countOut = arena.allocate(ValueLayout.JAVA_INT)
             val counted = vtable(PTR).invokeExact(method(decoder, DECODER_GET_FRAME_COUNT), decoder, countOut) as Int
             val count = if (counted >= 0) countOut.get(ValueLayout.JAVA_INT, 0) else 1
             var best: MemorySegment? = null
             var bestPixels = -1L
+            var largest: MemorySegment? = null
+            var largestPixels = -1L
             for (index in 0 until count.coerceIn(1, MAX_FRAMES)) {
                 val frame = out { vtable(INT_PTR).invokeExact(method(decoder, DECODER_GET_FRAME), decoder, index, it) as Int } ?: continue
                 val (width, height) = size(frame) ?: continue
                 val pixels = width.toLong() * height
-                if (pixels > bestPixels) {
+                if (pixels > largestPixels) {
+                    largest = frame
+                    largestPixels = pixels
+                }
+                if (pixels in (bestPixels + 1)..MAX_PIXELS) {
                     best = frame
                     bestPixels = pixels
                 }
             }
-            return best ?: failed("GetFrame")
+            return best ?: largest ?: failed("GetFrame")
         }
 
         private fun size(source: MemorySegment): Pair<Int, Int>? {

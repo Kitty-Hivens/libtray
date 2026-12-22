@@ -367,7 +367,7 @@ internal class Win32TrayImpl private constructor(
         }
     }
 
-    // ── Icon bytes → HICON ───────────────────────────────────────────────
+    // ── Icon bytes -> HICON ──────────────────────────────────────────────
     //
     // WIC decodes and scales into 32bpp BGRA, then CreateIcon. With a 32bpp
     // icon and a zero AND mask, Windows uses the alpha channel for
