@@ -1,6 +1,7 @@
 package dev.hivens.libtray.linux
 
 import dev.hivens.libtray.ICON_FIXTURES
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
@@ -10,8 +11,11 @@ import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import org.slf4j.LoggerFactory
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
@@ -87,6 +91,33 @@ class IconFilesTest {
         Files.delete(file)
         icons.file(png) shouldBe file
         Files.exists(file) shouldBe true
+    }
+
+    @Test
+    fun `a file written again still counts the tray that showed it`() {
+        val icons = icons()
+        val file = icons.file(png)
+        Files.delete(file)
+        // setIcon with the same bytes: the new file, then the one it replaces released.
+        icons.file(png) shouldBe file
+        icons.release(file)
+        now = now.plus(IconFiles.RETIRED_GRACE).plusSeconds(1)
+        icons.file(byteArrayOf(8))
+        Files.exists(file) shouldBe true
+    }
+
+    @Test
+    fun `the directory is locked even when the first icon comes from an interrupted thread`() {
+        Thread.currentThread().interrupt()
+        val dir = try {
+            icons().file(png).parent
+        } finally {
+            Thread.interrupted()
+        }
+        // This process holds it, so a second lock from the same JVM overlaps.
+        FileChannel.open(dir.resolve(IconFiles.LOCK_FILE), StandardOpenOption.WRITE).use { channel ->
+            shouldThrow<OverlappingFileLockException> { channel.tryLock() }
+        }
     }
 
     @Test
@@ -175,10 +206,19 @@ class IconFilesTest {
     fun `this process's own directories are never taken for abandoned`() {
         // As another copy of this class, loaded by another class loader, made it.
         // Testing its lock would close a channel to it and drop this process's lock.
-        val own = leftBehind("libtray-icons-${ProcessHandle.current().pid()}-other", ageSeconds = 3_600)
+        val own = leftBehind("libtray-icons-${IconFiles.identity}-other", ageSeconds = 3_600)
         now = Instant.now().plusSeconds(120)
         icons().file(png)
         Files.exists(own) shouldBe true
+    }
+
+    @Test
+    fun `another process with the same PID is not taken for this one`() {
+        // Every instance of a Flatpak app runs as the same PID in a namespace of its own.
+        val same = leftBehind("libtray-icons-${ProcessHandle.current().pid()}-1-other", ageSeconds = 3_600)
+        now = Instant.now().plusSeconds(120)
+        icons().file(png)
+        Files.exists(same) shouldBe false
     }
 
     @Test

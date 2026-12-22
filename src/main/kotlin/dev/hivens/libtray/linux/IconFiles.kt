@@ -37,18 +37,18 @@ import java.time.Instant
  * The tmpfs is memory, and the session's sockets live there too, so a file
  * goes once no tray shows it any more. Not at once: a host reads the file on
  * its own schedule and may still hold the previous name after a setIcon, so a
- * file no tray uses stays for [RETIRED_GRACE]. What is left goes when the
- * process exits.
+ * file no tray uses stays for at least [RETIRED_GRACE], and goes at the next
+ * icon change after that. What is left goes when the process exits.
  *
  * A process that is killed, or crashes, never gets to delete them. So each
  * process holds a lock on a file in its directory for as long as it runs, and
  * removes the directories of the others whose lock it can take, since the
  * kernel releases a lock when its owner dies. Two instances of a Flatpak app
  * share the directory their files live in, but each has a PID namespace of its
- * own, so the lock tells whether a directory's process runs. The PID in a
- * directory's name only keeps this process away from its own directories,
- * whichever copy of this class made them: closing any channel to a lock file
- * drops every lock the process holds on it.
+ * own, so the lock tells whether a directory's process runs. The process's
+ * [identity] in a directory's name only keeps this process away from its own
+ * directories, whichever copy of this class made them: closing any channel to
+ * a lock file drops every lock the process holds on it.
  */
 internal class IconFiles(
     private val log: Logger,
@@ -67,14 +67,12 @@ internal class IconFiles(
     private val entries = HashMap<String, Entry>()
 
     private var directory: Path? = null
-    private var unusable = false
+
+    /** Until when no directory is tried again, after one could not be made. */
+    private var unusableUntil: Instant? = null
 
     /** Holds the lock on [directory]'s [LOCK_FILE] while this process runs. Never closed. */
     private var lockChannel: FileChannel? = null
-
-    /** The directory the files go to, or null when it could not be made. */
-    @Synchronized
-    fun directory(): Path? = directoryOrNull()
 
     /**
      * A file holding [bytes] for a tray to show, or null when it could not be
@@ -86,9 +84,16 @@ internal class IconFiles(
     fun acquire(bytes: ByteArray): Path? {
         removeRetired()
         val digest = sha256(bytes)
+        var entry = entries[digest]
         // Something like systemd-tmpfiles may have cleaned it up since.
-        val known = entries[digest]?.takeIf { Files.exists(it.path) }
-        val entry = known ?: write(digest, bytes)?.let { Entry(it) }?.also { entries[digest] = it } ?: return null
+        if (entry == null || !Files.exists(entry.path)) {
+            val path = write(digest, bytes) ?: return null
+            // Written again where it was, the entry keeps counting the trays
+            // that show it. A new directory starts the count afresh.
+            if (entry == null || entries[digest] !== entry || entry.path != path) {
+                entry = Entry(path).also { entries[digest] = it }
+            }
+        }
         entry.users++
         entry.unusedSince = null
         return entry.path
@@ -136,12 +141,13 @@ internal class IconFiles(
 
     private fun directoryOrNull(): Path? {
         directory?.let { if (Files.isDirectory(it)) return it }
-        if (unusable) return null
+        unusableUntil?.let { if (clock() < it) return null }
         val parent = parent()
         return runCatching { createDirectory(parent) }
             .getOrElse {
                 log.warn("Could not make a directory for tray icons under {}: {}", parent, it.message)
-                unusable = true
+                // Tried again later, as a full tmpfs empties again.
+                unusableUntil = clock().plus(RETRY_DIRECTORY)
                 null
             }
             ?.also {
@@ -196,22 +202,34 @@ internal class IconFiles(
     }
 
     private fun createDirectory(parent: Path): Path {
-        val prefix = "$PREFIX${ProcessHandle.current().pid()}-"
+        val prefix = "$PREFIX$identity-"
         // Some filesystems refuse the attribute instead of ignoring it.
         val created = runCatching { Files.createTempDirectory(parent, prefix, ownerOnlyDirectory) }
             .getOrElse { Files.createTempDirectory(parent, prefix) }
         // One hook for the directory and whatever is in it at exit, where a
-        // deleteOnExit per file would keep every icon's path until then.
-        Runtime.getRuntime().addShutdownHook(Thread({ deleteTree(created) }, "libtray-icon-files"))
+        // deleteOnExit per file would keep every icon's path until then. It
+        // fails only when the JVM is already shutting down.
+        runCatching { Runtime.getRuntime().addShutdownHook(Thread({ deleteTree(created) }, "libtray-icon-files")) }
         // Without the lock the icons still work. Where the filesystem refuses
         // locks, the others cannot take this one either and leave it alone.
         runCatching {
             val channel = FileChannel.open(created.resolve(LOCK_FILE), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            channel.lock()
+            // tryLock, as lock() on a thread with its interrupt flag set
+            // closes the channel and takes no lock. Nobody else knows this
+            // file yet, so there is nothing to wait for.
+            if (channel.tryLock() == null) {
+                channel.close()
+                error("the lock is held already")
+            }
             lockChannel?.let { old -> runCatching { old.close() } }
             lockChannel = channel
             removeAbandoned(parent, created)
-        }.onFailure { log.debug("Could not lock {}, icons left by dead processes stay", created, it) }
+        }.onFailure {
+            log.warn(
+                "Could not lock {}: {}. Another process may take its icons for abandoned and remove them.",
+                created, it.message,
+            )
+        }
         return created
     }
 
@@ -221,14 +239,12 @@ internal class IconFiles(
      */
     private fun removeAbandoned(parent: Path, own: Path) {
         val owner = runCatching { Files.getOwner(own) }.getOrNull() ?: return
-        val ownPrefix = "$PREFIX${ProcessHandle.current().pid()}-"
+        val ownPrefix = "$PREFIX$identity-"
         val candidates = runCatching {
             Files.newDirectoryStream(parent, "$PREFIX*").use { stream -> stream.toList() }
         }.getOrDefault(emptyList())
         for (dir in candidates) {
-            // This process's own, from this copy of the class or another one,
-            // or another process's with the same PID in another namespace,
-            // which is only left behind.
+            // This process's own, from this copy of the class or another one.
             if (dir.fileName.toString().startsWith(ownPrefix)) continue
             if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) continue
             if (runCatching { Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS) }.getOrNull() != owner) continue
@@ -277,6 +293,19 @@ internal class IconFiles(
 
     internal companion object {
         private const val PREFIX = "libtray-icons-"
+
+        /**
+         * What tells this process's directories from every other's: its PID
+         * and when it started. The PID alone does not, as every instance of a
+         * Flatpak app runs as the same small PID in a namespace of its own.
+         */
+        internal val identity: String = ProcessHandle.current().let { process ->
+            val started = process.info().startInstant().map { it.toEpochMilli().toString() }.orElse("0")
+            "${process.pid()}-$started"
+        }
+
+        /** How long to wait before trying again for a directory that could not be made. */
+        private val RETRY_DIRECTORY: Duration = Duration.ofMinutes(1)
 
         /** What podman and docker put in every container they start. */
         private val CONTAINER_MARKERS = listOf(Path.of("/run/.containerenv"), Path.of("/.dockerenv"))
