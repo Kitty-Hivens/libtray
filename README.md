@@ -68,7 +68,7 @@ Available on Maven Central:
 
 ```kotlin
 dependencies {
-    implementation("dev.hivens:libtray:0.4.0")
+    implementation("dev.hivens:libtray:0.5.0")
 }
 ```
 
@@ -83,7 +83,7 @@ nixpkgs, it takes the copy the desktop already has open. When that finds
 nothing, `Tray.create` returns null and the log says so. Then pass the path,
 `-Ddev.hivens.libdbus=/nix/store/...-dbus-<version>-lib/lib/libdbus-1.so.3`,
 or the directory in `java.library.path`. On the module path, grant native
-access to `solibfinder` too, the automatic module name of its jar.
+access to `solibfinder` too, the module name its jar declares.
 
 **GraalVM native image.** The jar ships its reachability metadata in
 `META-INF/native-image/dev.hivens/libtray/`, which `native-image` picks up
@@ -273,6 +273,9 @@ Behaviour that changed under existing calls:
   256 pixels first, and the status button scales it to the menu bar.
 - On Linux and macOS an icon past 4096x4096 pixels is no longer refused. The
   tray host or `NSImage` decodes whatever it is given.
+
+libtray now depends on `dev.hivens:solibfinder`, which arrives with it. On the
+module path, grant native access to `solibfinder` as well as to libtray.
 
 ### From 0.3.0
 

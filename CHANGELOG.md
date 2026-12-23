@@ -3,7 +3,7 @@
 All notable changes to libtray will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.5.0]
 
 libtray no longer decodes icons. Each platform does it with its own decoder,
 so a tray no longer loads AWT or `libawt` into the process. `TrayBuilder` lost
@@ -45,9 +45,11 @@ has the details.
 ### Fixed
 - Linux: a plain jar or a jlinked runtime on NixOS, or any JDK from nixpkgs,
   found no libdbus and got no tray, as the dynamic linker there knows no
-  system library by name. libdbus is now loaded through solibfinder, which
+  system library by name. libdbus is now loaded through `dev.hivens:solibfinder`
+  0.1.2, a new dependency that arrives with libtray, which
   also looks at `-Ddev.hivens.libdbus`, `java.library.path`,
-  `NIX_LD_LIBRARY_PATH` and the copy other processes of the session have open.
+  `NIX_LD_LIBRARY_PATH` and the copy other processes of the same user have
+  open, when nobody else can write to it.
 
 ### Removed
 - `TrayBuilder.maxIconSize` and `TrayBuilder.subsampleOversizedIcons`, with
