@@ -149,6 +149,7 @@ dependencies {
     // DEBUG/INFO/WARN; nothing should fire at ERROR in normal operation
     // (failures degrade by returning null/false, not by throwing).
     api(libs.slf4j.api)
+    implementation(libs.solibfinder)
 
     testImplementation(platform("org.junit:junit-bom:${libs.versions.junit.get()}"))
     testImplementation(libs.junit.jupiter)
@@ -247,14 +248,31 @@ val sniHostTest = tasks.register<Test>("sniHostTest") {
 // Non-interactive macOS check: create, update, fire a menu item, close from
 // another thread. A program rather than a test because it has no UI toolkit
 // and runs the Cocoa loop on the main thread itself. Skipped off macOS.
+//
+// It also checks what ClassLoadTest checks on Linux and Windows: the program
+// loads no AWT, so a class of AWT or ImageIO in its log came from libtray.
 val macSmokeCheck = tasks.register<JavaExec>("macSmokeCheck") {
     group = "verification"
     description = "Create, drive and close a macOS status item without user input."
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("dev.hivens.libtray.macos.MacSmokeCheckKt")
+    val classLoadLog = layout.buildDirectory.file("mac-smoke-class-load.log")
     jvmArgs("--enable-native-access=ALL-UNNAMED", "-XstartOnFirstThread")
     val isMac = osName.contains("mac")
     onlyIf("macOS") { isMac }
+    doFirst {
+        val log = classLoadLog.get().asFile
+        log.parentFile.mkdirs()
+        log.delete()
+        (this as JavaExec).jvmArgs("-Xlog:class+load=info:file=${log.absolutePath}")
+    }
+    doLast {
+        val lines = classLoadLog.get().asFile.readLines()
+        check(lines.any { "dev.hivens.libtray.Tray " in it }) { "the class load log names no libtray class" }
+        val forbidden = Regex("""\] (java\.awt\.|javax\.imageio\.|sun\.awt\.|sun\.java2d\.)""")
+        val loaded = lines.filter { forbidden.containsMatchIn(it) }
+        check(loaded.isEmpty()) { "libtray loaded AWT or ImageIO classes on macOS:\n${loaded.joinToString("\n")}" }
+    }
 }
 
 // The tray next to AWT on macOS, created from a background thread and from the
@@ -325,8 +343,6 @@ val nativeCheckBuild = tasks.register<Exec>("nativeCheckBuild") {
     val windows = osName.contains("windows")
     inputs.files(classpath)
     inputs.property("graalvmHome", home.orElse(""))
-    // The whole directory: the build writes libawt and its companions next to
-    // the executable, and a missing one has to trigger a rebuild.
     outputs.dir(layout.buildDirectory.dir("native-check"))
     onlyIf("a check program for this OS") { main != null }
     doFirst {
@@ -364,9 +380,9 @@ val nativeCheck = tasks.register<Exec>("nativeCheck") {
 }
 
 // The same check program on the JVM under the GraalVM tracing agent, writing
-// what it observed to build/native-agent. The JDK entries for AWT and ImageIO
-// differ per platform, and this is how they are recorded on each one. CI
-// uploads the output. Run with a GraalVM as the Gradle JVM.
+// what it observed to build/native-agent, which shows what a native image of it
+// needs beyond the shipped metadata. CI uploads the output. Run with a GraalVM
+// as the Gradle JVM.
 tasks.register<JavaExec>("nativeAgentRun") {
     group = "verification"
     description = "Run this platform's check program on the JVM under the native-image agent."

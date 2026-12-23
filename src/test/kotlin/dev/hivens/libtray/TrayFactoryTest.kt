@@ -13,8 +13,7 @@ import org.junit.jupiter.api.Test
  */
 class TrayFactoryTest {
 
-    // 1x1 transparent PNG — minimal but ImageIO-decodable so the SNI
-    // backend's pngToPixmaps call doesn't choke during construction.
+    // 1x1 transparent PNG, minimal but a real image for the platform to decode.
     private val sampleIcon: ByteArray = byteArrayOf(
         // PNG header + IHDR + IDAT + IEND chunks for a 1x1 transparent image.
         // Generated via `convert -size 1x1 xc:transparent png:- | xxd -i`.

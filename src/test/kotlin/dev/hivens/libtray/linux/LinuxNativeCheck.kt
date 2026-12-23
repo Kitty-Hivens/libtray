@@ -1,7 +1,6 @@
 package dev.hivens.libtray.linux
 
 import dev.hivens.libtray.ICON_FIXTURES
-import dev.hivens.libtray.IconFixture
 import dev.hivens.libtray.Tray
 import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
@@ -9,13 +8,12 @@ import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
 import dev.hivens.libtray.expect
 import dev.hivens.libtray.fail
-import dev.hivens.libtray.hex
-import dev.hivens.libtray.iconProblem
 import dev.hivens.libtray.linux.DBusTestClient.Arg
-import dev.hivens.libtray.samplePoints
 import dev.hivens.libtray.solidPng
 import dev.hivens.libtray.startWatchdog
 import dev.hivens.libtray.step
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -27,10 +25,11 @@ import kotlin.system.exitProcess
  * and `nativeAgentRun` tasks provide.
  *
  * Covers what a native image is most likely to break: loading libdbus and
- * binding every downcall, decoding every kind of icon in [ICON_FIXTURES] to
- * the pixels the JVM gets and showing it at the right size, scaling an
- * oversized one, the watcher registration, host clicks and a menu click
- * and a scroll reaching the listener, the host going away, and close(). Exit code 0 means every step passed.
+ * binding every downcall, every kind of icon in [ICON_FIXTURES] reaching the
+ * host as a file with its bytes untouched, the watcher registration, host
+ * clicks and a menu click and a scroll reaching the listener, the host going
+ * away, and close(). The host decodes the icons, so no pixels are compared.
+ * Exit code 0 means every step passed.
  */
 fun main() {
     startWatchdog()
@@ -55,25 +54,16 @@ fun main() {
     step("registered with the watcher")
 
     if (host.getStringProperty(name, "Title") != "libtray native check") fail("Title property")
-    if (host.firstIconPixmapSize(name) != (32 to 32)) fail("IconPixmap property")
+    iconProblem(host, name, solidPng(32))?.let { fail("the initial icon: $it") }
+    if (host.firstIconPixmapSize(name) != null) fail("IconPixmap carries pixels")
     step("properties read")
 
-    // Past maxIconSize: decoded, averaged down and re-encoded.
-    if (!tray.setIcon(solidPng(300))) fail("setIcon")
-    val scaled = host.firstIconPixmapSize(name)
-    if (scaled != (256 to 256)) fail("oversized icon came back as $scaled, expected 256x256")
-    step("oversized icon scaled to 256x256")
-
-    // Every colour model and reader. Each icon follows a 16 px one, so the
-    // pixmap size only matches when this icon really replaced it. The pixels
-    // are read back as the host gets them, so a wrong byte order or a flipped
-    // row order in the IconPixmap marshalling fails here too.
     val problems = ICON_FIXTURES.mapNotNull { icon ->
-        if (!tray.setIcon(solidPng(16))) return@mapNotNull "the 16 px baseline was refused"
-        iconProblem(icon) { tray.setIcon(it) } ?: pixmapProblem(icon, host.firstIconPixmap(name))
+        val bytes = icon.bytes()
+        if (!tray.setIcon(bytes)) "${icon.name} was refused" else iconProblem(host, name, bytes)?.let { "${icon.name}: $it" }
     }
-    if (problems.isNotEmpty()) fail("icons that did not decode as on the JVM: $problems")
-    step("all ${ICON_FIXTURES.size} icon formats decoded as on the JVM and reached the host the right way up")
+    if (problems.isNotEmpty()) fail("icons that did not reach the host: $problems")
+    step("all ${ICON_FIXTURES.size} icons reached the host as files with their bytes")
 
     host.callNoResult(name, DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE, "Activate", listOf(Arg.Int32(0), Arg.Int32(0)))
     expect(events, TrayEvent.Activated)
@@ -96,13 +86,11 @@ fun main() {
     exitProcess(0)
 }
 
-/** What is wrong with the pixmap the host got for [icon], or null if nothing. */
-private fun pixmapProblem(icon: IconFixture, pixmap: DBusTestClient.Pixmap?): String? {
-    if (pixmap == null) return "${icon.name} reached the host with no pixmap"
-    if (pixmap.width != icon.shownSize || pixmap.height != icon.shownSize) {
-        return "${icon.name} is shown at ${pixmap.width}x${pixmap.height}, expected ${icon.shownSize}"
-    }
-    val shown = samplePoints(pixmap.width, pixmap.height).map { (x, y) -> pixmap.pixel(x, y) }
-    val expected = listOf(icon.corner, icon.opposite)
-    return if (shown == expected) null else "${icon.name} reaches the host as ${hex(shown)}, expected ${hex(expected)}"
+/** What is wrong with the icon the item [name] shows the host, expected to be [bytes], or null if nothing. */
+private fun iconProblem(host: DBusTestClient, name: String, bytes: ByteArray): String? {
+    val file = Path.of(host.getStringProperty(name, "IconName"))
+    if (!file.isAbsolute) return "IconName $file is no absolute path"
+    if (host.getStringProperty(name, "IconThemePath") != file.parent.toString()) return "IconThemePath is not the directory of $file"
+    if (!Files.readAllBytes(file).contentEquals(bytes)) return "$file does not hold the bytes given"
+    return null
 }

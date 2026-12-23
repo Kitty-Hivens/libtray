@@ -19,7 +19,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import dev.hivens.libtray.solidPng
-import dev.hivens.libtray.solidPngOf
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -64,7 +65,43 @@ class SniHostTest {
         host.getStringProperty(name, "Title") shouldBe "Host Test"
         host.getStringProperty(name, "Status") shouldBe "Active"
         host.getStringProperty(name, "Menu") shouldBe DBusTestClient.MENU_PATH
-        host.firstIconPixmapSize(name) shouldBe (32 to 32)
+        iconBytes(name) shouldBe solidPng(32).toList()
+    }
+
+    @Test
+    fun `the icon goes to the host as a file it reads and decodes itself`() {
+        val name = "org.libtray.HostTest.IconFile"
+        val tray = open(name)
+
+        // An absolute path, so every host reads it as a file whatever the format,
+        // and its directory as IconThemePath, where Quickshell looks it up.
+        val file = Path.of(host.getStringProperty(name, "IconName"))
+        file.isAbsolute shouldBe true
+        file.fileName.toString().endsWith(".png") shouldBe true
+        host.getStringProperty(name, "IconThemePath") shouldBe file.parent.toString()
+        host.firstIconPixmapSize(name) shouldBe null
+
+        // Not decoded here, so bytes nobody recognises go through as well, and
+        // it is the host that shows its missing icon image.
+        val unknown = byteArrayOf(1, 2, 3)
+        tray.setIcon(unknown) shouldBe true
+        iconBytes(name) shouldBe unknown.toList()
+        Path.of(host.getStringProperty(name, "IconName")).fileName.toString().contains('.') shouldBe false
+    }
+
+    @Test
+    fun `setIcon announces the new icon and the old file stays for a host that still reads it`() {
+        val name = "org.libtray.HostTest.NewIcon"
+        val tray = open(name)
+        val before = Path.of(host.getStringProperty(name, "IconName"))
+        host.watchItem()
+
+        tray.setIcon(solidPng(16)) shouldBe true
+        host.itemSignals(500) shouldContainExactly listOf("NewIcon")
+        val after = Path.of(host.getStringProperty(name, "IconName"))
+        (after == before) shouldBe false
+        iconBytes(name) shouldBe solidPng(16).toList()
+        Files.exists(before) shouldBe true
     }
 
     @Test
@@ -98,56 +135,13 @@ class SniHostTest {
     }
 
     @Test
-    fun `setIcon with undecodable bytes reports failure and keeps the current icon`() {
-        val name = "org.libtray.HostTest.UndecodableIcon"
+    fun `setIcon with no bytes reports failure and keeps the current icon`() {
+        val name = "org.libtray.HostTest.EmptyIcon"
         val tray = open(name)
 
-        tray.setIcon(byteArrayOf(1, 2, 3)) shouldBe false
-        // No bytes at all are the same case, not a reason to throw.
+        // Not a reason to throw either.
         tray.setIcon(ByteArray(0)) shouldBe false
-
-        host.firstIconPixmapSize(name) shouldBe (32 to 32)
-    }
-
-    @Test
-    fun `an icon whose pixmap would not fit one D-Bus array is refused and the item stays on the bus`() {
-        val name = "org.libtray.HostTest.HugeIcon"
-        val tray = Tray.create(
-            TrayBuilder(title = "huge icon", iconBytes = solidPng(32), maxIconSize = null, linuxBusName = name),
-        ) ?: error("Tray.create returned null on the private bus")
-        trays += tray
-
-        // 4096 x 4096 x 4 bytes is exactly the 64 MiB a D-Bus array may hold,
-        // and the a(iiay) around it adds width, height and a length. Sent, it
-        // made the bus daemon drop the item at the host's first IconPixmap
-        // query, and a larger one made libdbus abort the process. 4093 x 4099
-        // fits that array, but not the one GetAll puts every property in.
-        tray.setIcon(solidPng(4096)) shouldBe false
-        tray.setIcon(solidPngOf(4093, 4099)) shouldBe false
-        host.firstIconPixmapSize(name) shouldBe (32 to 32)
-
-        tray.setIcon(solidPngOf(4096, 4091)) shouldBe true
-        host.firstIconPixmapSize(name) shouldBe (4096 to 4091)
-        host.allPropertyTypes(name, DBusTestClient.ITEM_PATH, DBusTestClient.ITEM_IFACE).size shouldBe 15
-        host.getStringProperty(name, "Status") shouldBe "Active"
-    }
-
-    @Test
-    fun `with subsampling on, an icon past the D-Bus limit is shown smaller instead of refused`() {
-        val name = "org.libtray.HostTest.SubsampledIcon"
-        val tray = Tray.create(
-            TrayBuilder(
-                title = "subsampled icon", iconBytes = solidPng(32), maxIconSize = null,
-                linuxBusName = name, subsampleOversizedIcons = true,
-            ),
-        ) ?: error("Tray.create returned null on the private bus")
-        trays += tray
-
-        // Within the decode budget, but too large for one D-Bus array.
-        tray.setIcon(solidPng(4096)) shouldBe true
-        host.firstIconPixmapSize(name) shouldBe (2048 to 2048)
-        tray.setIcon(solidPngOf(4096, 4091)) shouldBe true
-        host.firstIconPixmapSize(name) shouldBe (4096 to 4091)
+        iconBytes(name) shouldBe solidPng(32).toList()
     }
 
     @Test
@@ -757,6 +751,9 @@ class SniHostTest {
             listOf(Arg.Int32(delta), Arg.Str(orientation)))
 
     private fun xy() = listOf(Arg.Int32(0), Arg.Int32(0))
+
+    /** The bytes of the file the item names as its icon. */
+    private fun iconBytes(name: String): List<Byte> = Files.readAllBytes(Path.of(host.getStringProperty(name, "IconName"))).toList()
 
     private fun take(events: LinkedBlockingQueue<TrayEvent>): TrayEvent =
         events.poll(2, TimeUnit.SECONDS) ?: error("no event within 2 s")

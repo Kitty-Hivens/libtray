@@ -3,6 +3,58 @@
 All notable changes to libtray will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+libtray no longer decodes icons. Each platform does it with its own decoder,
+so a tray no longer loads AWT or `libawt` into the process. `TrayBuilder` lost
+the two settings that steered the Java decoder. The README's migration section
+has the details.
+
+### Changed
+- Linux: the icon goes to the tray host as a file it reads and decodes itself.
+  The item publishes its absolute path as `IconName` and its directory as
+  `IconThemePath`, and leaves `IconPixmap` empty. The host's image loader
+  decides the formats: Qt on Plasma and Quickshell, gdk-pixbuf on GNOME, which
+  read PNG, JPEG, GIF and BMP, and WebP and SVG with their plugins installed.
+  A file no tray shows any more is deleted at the first icon change at least
+  30 seconds later, and one is written under another name and renamed, so a
+  host never reads one half written. The files live in a
+  directory of the process's own under `XDG_RUNTIME_DIR`, readable by the user
+  alone, named by the SHA-256 of their contents and deleted on exit. A process
+  that is killed leaves them behind, and the next one removes them, telling
+  from a file lock that their owner is gone. Inside Flatpak they go to
+  `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`, which the host sees.
+  A host that reads only `IconPixmap` shows no icon, and neither does a host
+  outside a container that does not share the runtime directory. A container
+  that sets no `XDG_RUNTIME_DIR` at all is logged as a warning.
+- Linux: `setIcon` returns true for any bytes once the file is written, since
+  the host decodes them later. Bytes it cannot read show its missing icon image.
+- Windows: icons are decoded and scaled by WIC, which also reads ICO and TIFF
+  and takes the largest image of an ICO. An embedded ICC profile is not
+  applied, where the JDK's JPEG reader applied it. An icon past 4096x4096
+  pixels is still refused before it is decoded.
+- macOS: the bytes go to `NSImage` as they are, and the status button scales an
+  image larger than the menu bar down to fit.
+- Linux and macOS: an icon past 4096x4096 pixels is no longer refused, since
+  libtray no longer decodes it there. The host's loader or `NSImage` decides.
+  Windows, where WIC decodes in this process, still refuses one.
+- Linux and Windows: a grayscale PNG shows the gray levels it stores. The JDK
+  reads gray as linear and lightened it on the way to sRGB, so mid grays were
+  shown too light, 0x40 as 0x89.
+
+### Fixed
+- Linux: a plain jar or a jlinked runtime on NixOS, or any JDK from nixpkgs,
+  found no libdbus and got no tray, as the dynamic linker there knows no
+  system library by name. libdbus is now loaded through solibfinder, which
+  also looks at `-Ddev.hivens.libdbus`, `java.library.path`,
+  `NIX_LD_LIBRARY_PATH` and the copy other processes of the session have open.
+
+### Removed
+- `TrayBuilder.maxIconSize` and `TrayBuilder.subsampleOversizedIcons`, with
+  their `Builder` setters. They only steered the Java decoder.
+- The AWT and ImageIO entries in the native-image metadata. A native image no
+  longer needs `libawt` and its companion libraries next to the executable.
+
 ## [0.4.0]
 
 `TrayEvent` has two new kinds and `Tray` a new property, and Kotlin consumers

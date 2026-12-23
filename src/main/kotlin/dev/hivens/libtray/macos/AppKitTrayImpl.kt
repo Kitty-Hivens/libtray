@@ -1,7 +1,6 @@
 package dev.hivens.libtray.macos
 
 import dev.hivens.libtray.EventDispatcher
-import dev.hivens.libtray.IconScaling
 import dev.hivens.libtray.MenuItemKey
 import dev.hivens.libtray.ScrollSteps
 import dev.hivens.libtray.Tray
@@ -47,7 +46,7 @@ import kotlin.math.sign
  *   3. Build the `NSStatusItem` via `[[NSStatusBar systemStatusBar]
  *      statusItemWithLength:NSSquareStatusItemLength]`. Retain it
  *      so it lives past the autorelease pool.
- *   4. Install initial icon (PNG → NSData → NSImage → button.image)
+ *   4. Install initial icon (bytes -> NSData -> NSImage -> button.image)
  *      and tooltip (button.toolTip).
  *   5. One NSMenu kept for the tray and updated in place on every
  *      [setMenu], an NSMenuItem per [MenuItemKey], with target-action wired
@@ -82,8 +81,6 @@ internal class AppKitTrayImpl private constructor(
     private val statusButton: MemorySegment, // NSStatusBarButton* (owned by statusItem)
     private val instanceId: Int,
     initial: TrayBuilder,
-    /** [initial]'s icon, already scaled by the caller so the main thread does not have to. */
-    initialIcon: ByteArray,
 ) : Tray {
 
     private val log = LoggerFactory.getLogger("libtray.AppKitTray")
@@ -140,12 +137,6 @@ internal class AppKitTrayImpl private constructor(
         return if (done.awaitPastInterrupt(CLOSE_ON_MAIN_TIMEOUT_MS)) shown else null
     }
 
-    /** See [dev.hivens.libtray.TrayBuilder.maxIconSize]; null disables scaling. */
-    private val maxIconSize: Int? = initial.maxIconSize
-
-    /** See [dev.hivens.libtray.TrayBuilder.subsampleOversizedIcons]. */
-    private val subsampleOversized: Boolean = initial.subsampleOversizedIcons
-
     /** See [dev.hivens.libtray.TrayBuilder.macosMenuOnPrimaryClick]. */
     private val menuOnPrimaryClick: Boolean = initial.macosMenuOnPrimaryClick
 
@@ -184,7 +175,8 @@ internal class AppKitTrayImpl private constructor(
         // title gets overwritten visually by setImage if the image
         // does succeed; otherwise it stays as the visible fallback.
         applyTitleFallback("●")
-        if (initialIcon.isNotEmpty()) showIcon(initialIcon)
+        // On the main thread, so the image is made before create() returns.
+        showIcon(initial.iconBytes)
         initial.tooltip?.takeIf { it.isNotEmpty() }?.let { applyTooltip(it) }
         initial.menu?.snapshot()?.let { applyMenu(it) }
     }
@@ -201,7 +193,8 @@ internal class AppKitTrayImpl private constructor(
             log.warn("setIcon got no bytes, keeping the current icon")
             return false
         }
-        return runCatching { applyIcon(iconBytes) }.getOrElse { t ->
+        // A copy, since the main queue decodes it after this returns.
+        return runCatching { showIcon(iconBytes.copyOf()) }.getOrElse { t ->
             log.warn("setIcon threw", t); false
         }
     }
@@ -333,39 +326,29 @@ internal class AppKitTrayImpl private constructor(
     // ── Internals: AppKit operations ─────────────────────────────────────
 
     /**
-     * PNG bytes → NSImage → install on the status item's button.
-     * `[NSImage initWithData:]` decodes any format AppKit understands;
-     * PNG is universally supported. Released to autorelease pool —
-     * the button retains the image when set.
+     * Icon bytes -> NSImage -> install on the status item's button, on the main
+     * queue. `[NSImage initWithData:]` decodes any format ImageIO.framework
+     * reads, the system's own decoder, so libtray decodes nothing. The button
+     * scales an image larger than the status bar down to fit, see
+     * [installClickHandler]. The image goes to the autorelease pool, as the
+     * button retains it when set.
      */
-    private fun applyIcon(rawPngBytes: ByteArray): Boolean {
-        // Scale on the calling thread, before the marshal: it is pure JVM
-        // image work with no AppKit involvement, and doing it here keeps
-        // the main queue free of a full-resolution decode + re-encode.
-        // Null when the icon is past the pixel budget, which fit has already logged.
-        val fitted = IconScaling.fit(rawPngBytes, maxIconSize, log, subsampleOversized) ?: return false
-        // An icon that already fits comes back as the caller's own array, and
-        // the main queue reads it after this returns.
-        return showIcon(if (fitted === rawPngBytes) fitted.copyOf() else fitted)
-    }
-
-    /** Install already scaled [pngBytes] on the button, on the main queue. */
-    private fun showIcon(pngBytes: ByteArray): Boolean =
+    private fun showIcon(iconBytes: ByteArray): Boolean =
         runOnMainQueue {
             autoreleasepool {
-                val nsData = bindings.nsData(pngBytes)
+                val nsData = bindings.nsData(iconBytes)
                 // Debug, not info: unlike the create-time steps below, this
                 // path runs on every setIcon call, and a consumer animating
                 // the tray glyph would get three lines per frame.
-                log.debug("applyIcon: NSData allocated, addr=0x{} bytes={}",
-                    nsData.address().toString(16), pngBytes.size)
+                log.debug("showIcon: NSData allocated, addr=0x{} bytes={}",
+                    nsData.address().toString(16), iconBytes.size)
                 val nsImageCls = bindings.cls("NSImage")
                 val allocated = bindings.handle("objc_msgSend_id")
                     .invokeExact(nsImageCls, bindings.sel("alloc")) as MemorySegment
                 val image = bindings.handle("objc_msgSend_id_id")
                     .invokeExact(allocated, bindings.sel("initWithData:"), nsData) as MemorySegment
                 if (image.address() == 0L) {
-                    log.warn("[NSImage initWithData:] returned NULL -- invalid PNG? Falling back to text title.")
+                    log.warn("[NSImage initWithData:] returned NULL, the bytes are no image it reads. Falling back to text title.")
                     // The button shows image and title side by side, so the old image has to go.
                     bindings.handle("objc_msgSend_void_id").invokeExact(
                         statusButton, bindings.sel("setImage:"), MemorySegment.NULL,
@@ -373,7 +356,7 @@ internal class AppKitTrayImpl private constructor(
                     setButtonTitle("●")
                     return@autoreleasepool
                 }
-                log.debug("applyIcon: NSImage created, addr=0x{}", image.address().toString(16))
+                log.debug("showIcon: NSImage created, addr=0x{}", image.address().toString(16))
                 // Force template OFF -- by default macOS may render our colored
                 // PNG as a black-only template (auto-inverting in dark mode),
                 // blanking out colored-only icons. setTemplate:NO uses it as-is.
@@ -390,20 +373,14 @@ internal class AppKitTrayImpl private constructor(
                 setButtonTitle("")
                 // setImage: retains the image; release our alloc +1 so it doesn't leak.
                 bindings.handle("objc_release").invokeExact(image) as Unit
-                log.debug("applyIcon: setImage: dispatched to status button (template=NO)")
+                log.debug("showIcon: setImage: dispatched to status button (template=NO)")
             }
         }
 
     /**
-     * Set a text title on the status button as a visible fallback —
-     * if image decoding fails silently and we have no icon, at least
-     * SOMETHING shows up in the menu bar instead of an invisible
-     * zero-width entry.
-     */
-    /**
      * Set the status button's title directly. The caller must already be on the
-     * Cocoa main queue (e.g. inside [applyIcon]'s marshaled block); use
-     * [applyTitleFallback] from anywhere else.
+     * Cocoa main queue, as [showIcon]'s block is. [applyTitleFallback] is for
+     * anywhere else.
      */
     private fun setButtonTitle(text: String) {
         runCatching {
@@ -414,6 +391,11 @@ internal class AppKitTrayImpl private constructor(
         }
     }
 
+    /**
+     * Set a text title on the status button as a visible fallback, so that if
+     * the image fails silently, something shows in the menu bar instead of an
+     * invisible zero-width entry.
+     */
     private fun applyTitleFallback(text: String) {
         runOnMainQueue { autoreleasepool { setButtonTitle(text) } }
     }
@@ -638,6 +620,11 @@ internal class AppKitTrayImpl private constructor(
             ) as Unit
             bindings.handle("objc_msgSend_void_sel").invokeExact(
                 statusButton, bindings.sel("setAction:"), bindings.sel("onStatusItemClick:"),
+            ) as Unit
+            // An NSImage is as many points as the image has pixels at 72 dpi,
+            // so a 256 pixel icon would be ten times the height of the bar.
+            bindings.handle("objc_msgSend_void_long").invokeExact(
+                statusButton, bindings.sel("setImageScaling:"), NS_IMAGE_SCALE_PROPORTIONALLY_DOWN,
             ) as Unit
 
             val allocated = bindings.handle("objc_msgSend_id")
@@ -966,6 +953,9 @@ internal class AppKitTrayImpl private constructor(
         /** `[NSEvent buttonNumber]` of the middle button. 0 is left, 1 right. */
         private const val MIDDLE_BUTTON_NUMBER: Long = 2
 
+        /** `NSImageScaleProportionallyDown` from NSCell.h. */
+        internal const val NS_IMAGE_SCALE_PROPORTIONALLY_DOWN: Long = 0
+
         // ── Main-thread marshaling (issue #3) ─────────────────────────────
 
         /** One action waiting for the main thread. A class of its own, so a caller that gives up can remove it. */
@@ -1258,18 +1248,10 @@ internal class AppKitTrayImpl private constructor(
             // main thread (OS thread 0). In an AWT, Swing or Compose app that
             // thread belongs to AWT, so the caller is never on it.
             if (isCocoaMainThread(bindings)) {
-                return createOnMainThread(bindings, builder, initialIcon(builder))
+                return createOnMainThread(bindings, builder)
             }
             return createThroughMainQueue(bindings, builder)
         }
-
-        /**
-         * The builder's icon scaled for the status item, or no bytes when it is
-         * past the pixel budget. The tray then keeps the text placeholder the
-         * constructor puts up before any icon.
-         */
-        private fun initialIcon(builder: TrayBuilder): ByteArray =
-            IconScaling.fit(builder.iconBytes, builder.maxIconSize, log, builder.subsampleOversizedIcons) ?: ByteArray(0)
 
         /**
          * Run [createOnMainThread] on the Cocoa main queue and wait for it.
@@ -1289,8 +1271,6 @@ internal class AppKitTrayImpl private constructor(
          * afterwards closes its tray again.
          */
         private fun createThroughMainQueue(bindings: ObjcBindings, builder: TrayBuilder): Tray? {
-            // Plain JVM work, kept off the main thread, which in these apps is AWT's.
-            val icon = initialIcon(builder)
             val handoff = Any()
             var abandoned = false
             var finished = false
@@ -1301,7 +1281,7 @@ internal class AppKitTrayImpl private constructor(
                 try {
                     if (synchronized(handoff) { abandoned }) return
                     val tray = if (hostRunsApplication(bindings)) {
-                        createOnMainThread(bindings, builder, icon)
+                        createOnMainThread(bindings, builder)
                     } else {
                         log.warn(
                             "No UI toolkit runs the Cocoa application yet, so the tray is not created. " +
@@ -1360,8 +1340,8 @@ internal class AppKitTrayImpl private constructor(
             return global.reinterpret(ValueLayout.ADDRESS.byteSize()).get(ValueLayout.ADDRESS, 0)
         }
 
-        /** Build the status item and the tray around it, showing the already scaled [icon]. Cocoa main thread only. */
-        private fun createOnMainThread(bindings: ObjcBindings, builder: TrayBuilder, icon: ByteArray): Tray? {
+        /** Build the status item and the tray around it. Cocoa main thread only. */
+        private fun createOnMainThread(bindings: ObjcBindings, builder: TrayBuilder): Tray? {
             return runCatching {
                 log.info("[create] step 1/5: ensure NSApplication is initialised")
                 ensureNSApplicationInitialised(bindings)
@@ -1414,7 +1394,7 @@ internal class AppKitTrayImpl private constructor(
                     ) as Unit
                 }
                 log.info("AppKit status item up: 0x{}", retainedItem.address().toString(16))
-                AppKitTrayImpl(bindings, retainedItem, button, instanceCounter.incrementAndGet(), builder, icon) as Tray
+                AppKitTrayImpl(bindings, retainedItem, button, instanceCounter.incrementAndGet(), builder) as Tray
             }.onFailure { log.warn("AppKit tray construction threw", it) }.getOrNull()
         }
 

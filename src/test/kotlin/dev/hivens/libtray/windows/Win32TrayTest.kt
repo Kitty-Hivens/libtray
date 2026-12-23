@@ -6,13 +6,13 @@ import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
 import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
-import dev.hivens.libtray.hex
-import dev.hivens.libtray.samplePoints
 import dev.hivens.libtray.solidPng
+import dev.hivens.libtray.pngOf
 import io.kotest.matchers.shouldBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
+import org.slf4j.LoggerFactory
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
@@ -306,25 +306,50 @@ class Win32TrayTest {
     }
 
     @Test
-    fun `every test icon reaches the shell the right way up`() {
+    fun `every test icon reaches the shell decoded, scaled and the right way up`() {
         // Read back from the HICON the shell got, the step where icons once
         // came out upside down: CreateIcon takes rows top-down, unlike a DIB.
-        // RGB only, as CreateIcon is free to treat alpha its own way.
         val tray = open() as Win32TrayImpl
         try {
-            val problems = ICON_FIXTURES.mapNotNull { icon ->
-                if (!tray.setIcon(icon.bytes())) return@mapNotNull "${icon.name} was refused"
-                val handle = tray.currentIconHandle ?: return@mapNotNull "${icon.name} left no icon"
-                val size = icon.shownSize
-                val pixels = IconReadback.pixels(handle, size)
-                val shown = samplePoints(size, size).map { (x, y) -> pixels[y * size + x] and 0xFFFFFF }
-                val expected = listOf(icon.corner, icon.opposite).map { it and 0xFFFFFF }
-                if (shown == expected) null else "${icon.name} is held as ${hex(shown)}, expected ${hex(expected)}"
-            }
-            problems shouldBe emptyList()
+            ICON_FIXTURES.mapNotNull { icon -> shownIconProblem(tray, icon) } shouldBe emptyList()
         } finally {
             tray.close()
         }
+    }
+
+    @Test
+    fun `an icon past the pixel budget is refused before it is decoded and the current one stays`() {
+        val tray = open() as Win32TrayImpl
+        try {
+            val before = tray.currentIconHandle
+            // A real PNG WIC would decode and scale, of a few hundred KiB that
+            // decode to 95 MiB. Only the budget refuses it.
+            tray.setIcon(solidPng(5000)) shouldBe false
+            tray.currentIconHandle shouldBe before
+            // Bytes no decoder reads are refused the same way.
+            tray.setIcon(byteArrayOf(1, 2, 3)) shouldBe false
+            tray.currentIconHandle shouldBe before
+        } finally {
+            tray.close()
+        }
+    }
+
+    @Test
+    fun `transparent edges keep their colour when an icon is scaled`() {
+        // Transparent black on the left, opaque white on the right, 301 wide,
+        // so the edge falls inside a pixel once scaled to 256. Scaled without
+        // premultiplied alpha, the black of the transparent half bleeds into
+        // the edge pixels and draws a dark seam.
+        val png = pngOf(301, 301) { x, _ -> if (x < 150) 0 else 0xFFFFFFFF.toInt() }
+        val decoded = WicDecoder.decode(png, LoggerFactory.getLogger("libtray.test")) ?: error("not decoded")
+        decoded.width shouldBe 256
+        val row = 128 * decoded.width * 4
+        val edge = (0 until decoded.width).map { x ->
+            val at = row + x * 4
+            listOf(2, 1, 0, 3).map { decoded.bgra[at + it].toInt() and 0xFF }  // R, G, B, A
+        }.filter { (_, _, _, alpha) -> alpha in 1..254 }
+        edge.isEmpty() shouldBe false
+        edge.filter { (r, g, b, _) -> minOf(r, g, b) < 0xF0 } shouldBe emptyList()
     }
 
     private fun open(): Tray = Tray.create(

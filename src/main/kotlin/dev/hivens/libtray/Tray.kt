@@ -68,16 +68,33 @@ public interface Tray : AutoCloseable {
     public fun setTooltip(text: String): Boolean
 
     /**
-     * Replace the icon. PNG works on every platform. Linux and Windows decode
-     * through ImageIO, so they take what the JDK reads (PNG, JPEG, GIF, BMP)
-     * and not ICO or ICNS. macOS passes the bytes to NSImage, which also takes
-     * formats like ICNS. The README lists what a GraalVM native image is
-     * checked to decode, and what it needs to ship for that.
+     * Replace the icon. libtray decodes nothing itself, the platform does, so
+     * the formats are the platform's. PNG works on every platform.
      *
-     * Bytes that do not decode leave the current icon in place on Linux and
-     * Windows, which return false. macOS decodes on the main thread, shows a
-     * text placeholder instead, and can still return true. An empty array
-     * keeps the current icon and returns false on every platform.
+     * - Linux: the tray host reads the bytes from a file and decodes them
+     *   with its own image loader, Qt on Plasma and Quickshell, gdk-pixbuf
+     *   on GNOME. Those read PNG, JPEG, GIF and BMP, and WebP and SVG where
+     *   the host has the plugins installed: qt6-imageformats and qt6-svg for
+     *   Qt, webp-pixbuf-loader and librsvg for gdk-pixbuf.
+     * - Windows: WIC decodes PNG, JPEG, GIF, BMP, ICO and TIFF, and scales
+     *   an icon larger than 256 pixels down to fit. An icon that would
+     *   decode to more than 4096x4096 pixels is refused before it is
+     *   decoded.
+     * - macOS: `NSImage` decodes, which also takes ICNS, HEIC and PDF, and
+     *   the status bar shrinks a large icon to fit.
+     *
+     * Only Windows refuses an icon for its size, since only there is the
+     * decoder in this process and under libtray's control. On Linux and macOS
+     * the host's loader or `NSImage` decides what it takes, so bytes from an
+     * untrusted source, such as somebody's avatar, are worth a size check
+     * before they get here.
+     *
+     * Bytes that do not decode leave the current icon in place on Windows,
+     * which returns false. macOS decodes on the main thread, shows a text
+     * placeholder instead, and can still return true. A Linux host decodes on
+     * its own schedule and shows its missing icon image, while this returns
+     * true once the file is written and the host told. An empty array keeps
+     * the current icon and returns false on every platform.
      * @return false when the tray is closed or the change failed. See the
      *   class KDoc for what true means on each platform.
      */

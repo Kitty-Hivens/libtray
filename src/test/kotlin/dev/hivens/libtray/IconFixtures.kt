@@ -1,15 +1,15 @@
 package dev.hivens.libtray
 
-import java.awt.image.BufferedImage
+import kotlin.math.abs
 
 /**
  * An icon file under src/test/resources/icons with what it is and what it
  * decodes to: [kind] as [fileKind] reads it from the bytes, [corner] and
- * [opposite] as the ARGB the JVM decodes at the two [samplePoints], and
- * [shownSize] as the edge it is shown at once libtray has scaled it. Together
- * they cover the colour models, bit depths and ImageIO readers icon decoding
- * goes through, and a native image only decodes the ones its metadata covers,
- * so the native checks set every one of them and compare both points.
+ * [opposite] as the ARGB at the two [samplePoints] without colour management,
+ * and [shownSize] as the edge Windows keeps: the largest image of the file,
+ * scaled to fit 256 by WIC.
+ * Together they cover the colour models, bit depths and formats a system
+ * decoder goes through.
  *
  * Every icon has a top-left quadrant that differs from the rest. A single
  * colour only shows that the decoder produced it somewhere, while two points
@@ -26,12 +26,26 @@ internal class IconFixture(
     fun bytes(): ByteArray =
         IconFixture::class.java.getResourceAsStream("/icons/$name")?.use { it.readAllBytes() }
             ?: error("missing test icon $name")
+
+    /**
+     * Whether [shown], the ARGB at the two sample points, is this icon. RGB
+     * only, as alpha is the platform's to treat its own way. A lossy format
+     * may come out a few levels off, as decoders round differently.
+     */
+    fun matches(shown: List<Int>): Boolean {
+        val tolerance = if (kind == "jpeg") 3 else 0
+        return shown.size == 2 && listOf(corner, opposite).zip(shown).all { (want, got) ->
+            (0..16 step 8).all { shift -> abs((want ushr shift and 0xFF) - (got ushr shift and 0xFF)) <= tolerance }
+        }
+    }
 }
 
 private const val TEAL = 0xFF03DAC6.toInt()
 private const val PURPLE = 0xFFBB86FC.toInt()
-private const val DARK_GRAY = 0xFF898989.toInt()
-private const val LIGHT_GRAY = 0xFFDFDFDF.toInt()
+// The gray icons store 0x40 and 0xBC. ImageIO showed them as 0x89 and 0xDF,
+// as it reads gray as linear and lightens it on the way to sRGB.
+private const val DARK_GRAY = 0xFF404040.toInt()
+private const val LIGHT_GRAY = 0xFFBCBCBC.toInt()
 
 internal val ICON_FIXTURES = listOf(
     IconFixture("rgba8-32.png", "png depth=8 colourType=6", TEAL, PURPLE),
@@ -48,16 +62,19 @@ internal val ICON_FIXTURES = listOf(
     // A PNG with an iCCP chunk, as image editors write them. A gradient, so
     // its quadrants differ without a drawn corner.
     IconFixture("rgba16-iccp-32.png", "png depth=16 colourType=6", 0x20DE0021, 0xD72100DE.toInt()),
-    // A palette PNG past maxIconSize, so it also goes through scaling.
-    IconFixture("pal8-300.png", "png depth=8 colourType=3", TEAL, PURPLE, IconScaling.DEFAULT_MAX_SIZE),
+    // A palette PNG larger than 256, which Windows scales down.
+    IconFixture("pal8-300.png", "png depth=8 colourType=3", TEAL, PURPLE, 256),
     IconFixture("plain-32.gif", "gif", TEAL, PURPLE),
     // JPEG is lossy, so the corner comes back one level off the colour drawn.
     IconFixture("plain-32.jpg", "jpeg", 0xFF02DAC5.toInt(), PURPLE),
     // A JPEG with an embedded ICC profile, as Photoshop or an iPhone save
-    // them. Without the profile its points would come out as ffdd001f and
-    // ff2000df.
-    IconFixture("icc-32.jpg", "jpeg", 0xFFEF0062.toInt(), 0xFF6300F0.toInt()),
+    // them. WIC does not apply the profile, so these are the colours as
+    // stored. With it applied they would be ffef0062 and ff6300f0.
+    IconFixture("icc-32.jpg", "jpeg", 0xFFDD001F.toInt(), 0xFF2000DF.toInt()),
     IconFixture("plain-32.bmp", "bmp", TEAL, PURPLE),
+    // Three sizes, smallest first, so a decoder that takes the first image
+    // instead of the largest shows it at 16.
+    IconFixture("plain-48.ico", "ico", TEAL, PURPLE, 48),
 )
 
 /**
@@ -75,33 +92,9 @@ internal fun fileKind(bytes: ByteArray): String = when {
     bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() -> "gif"
     (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8 -> "jpeg"
     bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte() -> "bmp"
+    bytes[0].toInt() == 0 && bytes[1].toInt() == 0 && bytes[2].toInt() == 1 && bytes[3].toInt() == 0 -> "ico"
     else -> "unknown"
 }
 
-/** The ARGB at the two [samplePoints] of [image]. */
-internal fun samples(image: BufferedImage): List<Int> =
-    samplePoints(image.width, image.height).map { (x, y) -> image.getRGB(x, y) }
-
-/** The ARGB at the two [samplePoints] of [bytes] as [IconScaling.decode] reads them, or null if they do not decode. */
-internal fun decodedSamples(bytes: ByteArray): List<Int>? =
-    runCatching { IconScaling.decode(bytes) }.getOrNull()?.let(::samples)
-
 /** ARGB values as hex, for failure messages. */
 internal fun hex(values: List<Int>?): String = values?.joinToString(", ") { it.toUInt().toString(16) } ?: "nothing"
-
-/**
- * What is wrong with [icon] in this process, or null if nothing. Checks the
- * pixels the decoder produces at both sample points, since a native image
- * missing a resource can decode without an error and still get the colours
- * wrong, and that [setIcon] accepts the icon.
- */
-internal fun iconProblem(icon: IconFixture, setIcon: (ByteArray) -> Boolean): String? {
-    val bytes = icon.bytes()
-    val decoded = decodedSamples(bytes)
-    val expected = listOf(icon.corner, icon.opposite)
-    if (decoded != expected) {
-        return "${icon.name} decodes to ${hex(decoded)}, expected ${hex(expected)}"
-    }
-    if (!setIcon(bytes)) return "${icon.name} was refused by setIcon"
-    return null
-}

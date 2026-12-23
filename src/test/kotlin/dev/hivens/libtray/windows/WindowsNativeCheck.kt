@@ -8,7 +8,6 @@ import dev.hivens.libtray.TrayMenu
 import dev.hivens.libtray.TrayMenuItem
 import dev.hivens.libtray.expect
 import dev.hivens.libtray.fail
-import dev.hivens.libtray.iconProblem
 import dev.hivens.libtray.solidPng
 import dev.hivens.libtray.startWatchdog
 import dev.hivens.libtray.step
@@ -18,8 +17,9 @@ import kotlin.system.exitProcess
 /**
  * The Win32 backend driven as a plain program, so it can run as a GraalVM
  * native image as well as on the JVM. Same steps as [Win32TrayTest]: create
- * and update a notification area icon, post the tray window the shell's
- * version 4 callbacks, and close. Exit code 0 means every step passed.
+ * and update a notification area icon, decode every test icon with WIC and
+ * read it back from the HICON, post the tray window the shell's version 4
+ * callbacks, and close. Exit code 0 means every step passed.
  */
 fun main() {
     startWatchdog()
@@ -36,17 +36,15 @@ fun main() {
     step("created")
 
     if (!tray.setTooltip("updated") || !tray.setIcon(solidPng(16))) fail("update")
-    // Past maxIconSize: decoded, averaged down and re-encoded. The backend
-    // rejects anything over 256, so this fails if scaling did not happen.
-    if (!tray.setIcon(solidPng(300))) fail("setIcon with an icon that needs scaling")
     step("updated")
 
-    // Every colour model and reader, compared with the JVM's pixels. setIcon
-    // also has to accept each one, which it only does for an icon of at most
-    // 256 px, so an oversized one that missed its scaling fails as well.
-    val problems = ICON_FIXTURES.mapNotNull { icon -> iconProblem(icon) { tray.setIcon(it) } }
-    if (problems.isNotEmpty()) fail("icons that did not decode as on the JVM: $problems")
-    step("all ${ICON_FIXTURES.size} icon formats decoded as on the JVM")
+    // Every vtable call shape WIC is reached through, and the colour models,
+    // bit depths and formats it decodes, read back from the HICON.
+    val problems = ICON_FIXTURES.mapNotNull { icon -> shownIconProblem(tray as Win32TrayImpl, icon) }
+    if (problems.isNotEmpty()) fail("icons that did not decode as expected: $problems")
+    step("all ${ICON_FIXTURES.size} icons decoded by WIC and held the right way up")
+    if (tray.setIcon(solidPng(5000))) fail("an icon past the pixel budget was taken")
+    step("an icon past the pixel budget refused")
 
     post(tray, Win32Bindings.WM_LBUTTONUP)
     expect(events, TrayEvent.Activated)

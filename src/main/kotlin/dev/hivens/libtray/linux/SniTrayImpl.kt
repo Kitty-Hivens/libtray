@@ -1,7 +1,6 @@
 package dev.hivens.libtray.linux
 
 import dev.hivens.libtray.EventDispatcher
-import dev.hivens.libtray.IconScaling
 import dev.hivens.libtray.Tray
 import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
@@ -17,6 +16,7 @@ import java.lang.foreign.Arena
 import java.lang.foreign.MemorySegment
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
+import java.nio.file.Path
 import java.util.concurrent.Executor
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadLocalRandom
@@ -45,7 +45,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *      we call it with our well-known name.
  *   4. The host then queries our `/StatusNotifierItem` object's
  *      properties via `org.freedesktop.DBus.Properties.Get` and
- *      `GetAll` and renders the icon. Property responses are the bulk
+ *      `GetAll` and renders the icon, which it reads from a file and
+ *      decodes itself (see [IconFiles]). Property responses are the bulk
  *      of [dispatchOne] below.
  *   5. User clicks: host invokes `Activate` / `SecondaryActivate` /
  *      `ContextMenu` / `Scroll` on us. We fire the matching
@@ -112,17 +113,13 @@ internal class SniTrayImpl internal constructor(
     /** Returns the Title currently shown to hosts: tooltip override if any, else appTitle. */
     private fun currentTitle(): String = tooltip.ifBlank { appTitle }
 
-    /** See [dev.hivens.libtray.TrayBuilder.maxIconSize]; null disables scaling. */
-    private val maxIconSize: Int? = initial.maxIconSize
-
-    /** See [dev.hivens.libtray.TrayBuilder.subsampleOversizedIcons]. */
-    private val subsampleOversized: Boolean = initial.subsampleOversizedIcons
-
-    @Volatile private var iconPixmap: List<Pixmap> =
-        IconScaling.fit(initial.iconBytes, maxIconSize, log, subsampleOversized)?.let(::pngToPixmaps).orEmpty().ifEmpty {
-            log.warn("The initial tray icon ({} bytes) could not be used, the tray has none", initial.iconBytes.size)
-            emptyList()
-        }
+    /**
+     * The file the host reads the icon from, published as `IconName` with its
+     * directory as `IconThemePath`, or null when none could be written.
+     */
+    @Volatile private var iconFile: Path? = iconFiles.acquire(initial.iconBytes).also {
+        if (it == null) log.warn("The initial tray icon ({} bytes) could not be written, the tray has none", initial.iconBytes.size)
+    }
     @Volatile private var tooltip: String = initial.tooltip ?: ""
     private val menuIds = AtomicInteger(0)
     @Volatile private var menuLayout: DBusMenuLayout =
@@ -137,6 +134,9 @@ internal class SniTrayImpl internal constructor(
      * revision. Never taken while [nativeLock] is held.
      */
     private val menuLock = Any()
+
+    /** Makes swapping [iconFile] and releasing the old one one step, against a setIcon or close() racing it. */
+    private val iconLock = Any()
     private val layoutRevision = AtomicInteger(0)
     private val open = AtomicBoolean(true)
 
@@ -259,14 +259,16 @@ internal class SniTrayImpl internal constructor(
             log.warn("setIcon got no bytes, keeping the current icon")
             return false
         }
-        // Null when the icon is past the pixel budget, which fit has already logged.
-        val fitted = IconScaling.fit(iconBytes, maxIconSize, log, subsampleOversized) ?: return false
-        val pixmaps = pngToPixmaps(fitted)
-        if (pixmaps.isEmpty()) {
-            log.warn("Could not decode the new tray icon ({} bytes), keeping the current one", iconBytes.size)
-            return false
+        // Logged by IconFiles when it fails.
+        val file = iconFiles.acquire(iconBytes) ?: return false
+        val previous = synchronized(iconLock) {
+            if (!open.get()) {
+                iconFiles.release(file)
+                return false
+            }
+            iconFile.also { iconFile = file }
         }
-        iconPixmap = pixmaps
+        previous?.let(iconFiles::release)
         return signalling("setIcon") { emitSignal("NewIcon") }
     }
 
@@ -328,6 +330,9 @@ internal class SniTrayImpl internal constructor(
     override fun close() {
         if (!open.compareAndSet(true, false)) return
         events.close()
+        // The host may still draw it until it notices the item is gone, which
+        // the grace before a released file is deleted covers.
+        synchronized(iconLock) { iconFile }?.let(iconFiles::release)
         // dispatchLoop checks open.get() and exits within its next poll
         // (~POLL_TIMEOUT_MS). Don't hard-interrupt — that could leave the
         // connection in a weird half-closed state with the watcher still
@@ -812,13 +817,19 @@ internal class SniTrayImpl internal constructor(
             "Title"         -> appendVariantString(call, parent, currentTitle())
             "Status"        -> appendVariantString(call, parent, "Active")
             "WindowId"      -> appendVariantInt(call, parent, 0)
-            "IconName"      -> appendVariantString(call, parent, "")
-            "IconPixmap"    -> appendVariantIconPixmap(call, parent, iconPixmap)
+            // An absolute path is not in the spec, but it is the one form
+            // Plasma, the GNOME AppIndicator extension and Quickshell all load
+            // whatever the format: the first two read it as a file, the last
+            // looks its file name up in IconThemePath. A plain name would go
+            // through icon theme lookup, which only tries .png, .svg and .xpm.
+            "IconName"      -> appendVariantString(call, parent, iconFile?.toString() ?: "")
+            "IconThemePath" -> appendVariantString(call, parent, iconFile?.parent?.toString() ?: "")
+            "IconPixmap"    -> appendVariantEmptyIconPixmap(call, parent)
             "OverlayIconName"   -> appendVariantString(call, parent, "")
             "AttentionIconName" -> appendVariantString(call, parent, "")
             // Typed a(iiay) by the spec even though libtray never sets them.
-            "OverlayIconPixmap"   -> appendVariantIconPixmap(call, parent, emptyList())
-            "AttentionIconPixmap" -> appendVariantIconPixmap(call, parent, emptyList())
+            "OverlayIconPixmap"   -> appendVariantEmptyIconPixmap(call, parent)
+            "AttentionIconPixmap" -> appendVariantEmptyIconPixmap(call, parent)
             "AttentionMovieName"  -> appendVariantString(call, parent, "")
             // ToolTip deliberately empty — see [currentTitle] for the
             // single-source-of-truth rationale. Sending an empty struct
@@ -914,61 +925,16 @@ internal class SniTrayImpl internal constructor(
         closeContainer(parent, variant)
     }
 
-    private fun appendVariantIconPixmap(call: Arena, parent: MemorySegment, pixmaps: List<Pixmap>) {
-        // IconPixmap signature: a(iiay) — array of (width, height, ARGB32-network-order bytes).
-        // Variant outer signature is the FULL type "a(iiay)"; the array's
-        // element signature is the struct alone "(iiay)". Initial commit
-        // had both as "(iiay)" which made libdbus reject the array open
-        // ("Writing an element of type array, but the expected type here
-        // is struct") — caught by manual smoke on Hyprland.
-        val variantSig = call.allocateUtf8("a(iiay)")
-        val elementSig = call.allocateUtf8("(iiay)")
+    /**
+     * An empty `a(iiay)`. The pixel properties stay empty, as the host reads
+     * the icon from the file, but a host with a typed proxy needs the type.
+     * The variant carries the full type, the array only its element.
+     */
+    private fun appendVariantEmptyIconPixmap(call: Arena, parent: MemorySegment) {
         val variant = call.allocate(bindings.messageIterLayout)
-        openContainer(parent, DBusBindings.DBUS_TYPE_VARIANT, variantSig, variant)
+        openContainer(parent, DBusBindings.DBUS_TYPE_VARIANT, call.allocateUtf8("a(iiay)"), variant)
         val arr = call.allocate(bindings.messageIterLayout)
-        openContainer(variant, DBusBindings.DBUS_TYPE_ARRAY, elementSig, arr)
-
-        for (px in pixmaps) {
-            val struct = call.allocate(bindings.messageIterLayout)
-            openContainer(arr, DBusBindings.DBUS_TYPE_STRUCT, MemorySegment.NULL, struct)
-
-            val intBuf = call.allocate(ValueLayout.JAVA_INT)
-            intBuf.set(ValueLayout.JAVA_INT, 0, px.width)
-            bindings.handle("dbus_message_iter_append_basic")
-                .invokeExact(struct, DBusBindings.DBUS_TYPE_INT32.toInt(), intBuf) as Int
-            intBuf.set(ValueLayout.JAVA_INT, 0, px.height)
-            bindings.handle("dbus_message_iter_append_basic")
-                .invokeExact(struct, DBusBindings.DBUS_TYPE_INT32.toInt(), intBuf) as Int
-
-            // ay (byte array) — open, bulk-append the ARGB bytes, close.
-            // append_fixed_array marshals the whole run in one downcall.
-            // Per-byte append_basic (what this used to do) cost one FFM
-            // downcall per byte: 16 KiB of downcalls for a 64x64 icon and
-            // 4.2 million for a 1024x1024 one, on every property query the
-            // host makes.
-            val byteSig = call.allocateUtf8("y")
-            val byteArr = call.allocate(bindings.messageIterLayout)
-            openContainer(struct, DBusBindings.DBUS_TYPE_ARRAY, byteSig, byteArr)
-            if (px.argbNetworkOrder.isNotEmpty()) {
-                val bytes = call.allocate(px.argbNetworkOrder.size.toLong())
-                MemorySegment.copy(
-                    px.argbNetworkOrder, 0, bytes, ValueLayout.JAVA_BYTE, 0,
-                    px.argbNetworkOrder.size,
-                )
-                // libdbus dereferences `value` once, so hand it the address
-                // of a slot holding the buffer pointer, not the buffer.
-                val bytesPtr = call.allocate(ValueLayout.ADDRESS)
-                bytesPtr.set(ValueLayout.ADDRESS, 0, bytes)
-                bindings.handle("dbus_message_iter_append_fixed_array").invokeExact(
-                    byteArr, DBusBindings.DBUS_TYPE_BYTE.toInt(), bytesPtr,
-                    px.argbNetworkOrder.size,
-                ) as Int
-            }
-            closeContainer(struct, byteArr)
-
-            closeContainer(arr, struct)
-        }
-
+        openContainer(variant, DBusBindings.DBUS_TYPE_ARRAY, call.allocateUtf8("(iiay)"), arr)
         closeContainer(variant, arr)
         closeContainer(parent, variant)
     }
@@ -1503,48 +1469,12 @@ internal class SniTrayImpl internal constructor(
         }
     }
 
-    private data class Pixmap(val width: Int, val height: Int, val argbNetworkOrder: ByteArray)
-
-    /**
-     * Decode a PNG (or any ImageIO-supported format) into the ARGB32
-     * network-byte-order layout that StatusNotifierItem's `IconPixmap`
-     * property expects. SNI accepts an array of multi-resolution
-     * pixmaps; we ship just one matching the input image's size.
-     */
-    private fun pngToPixmaps(bytes: ByteArray): List<Pixmap> {
-        return runCatching {
-            val img = IconScaling.decode(bytes, subsampleOversized, log, IconScaling.MAX_SUBSAMPLED_PIXELS) ?: return emptyList()
-            val w = img.width
-            val h = img.height
-            // Past the D-Bus array limit, libdbus either aborts the process
-            // inside the append or builds a reply the bus daemon disconnects
-            // the item for, at the host's first IconPixmap query, which comes
-            // on its own schedule. Only reachable with scaling off.
-            if (w.toLong() * h * 4 > MAX_PIXMAP_BYTES) {
-                log.warn("Icon {}x{} is too large to send over D-Bus, keep it a little below 4096x4096 or leave maxIconSize on", w, h)
-                return emptyList()
-            }
-            val argb = IntArray(w * h)
-            img.getRGB(0, 0, w, h, argb, 0, w)
-            val out = ByteArray(w * h * 4)
-            for (i in argb.indices) {
-                val px = argb[i]
-                // Network byte order: A R G B.
-                out[i * 4]     = ((px ushr 24) and 0xFF).toByte()
-                out[i * 4 + 1] = ((px ushr 16) and 0xFF).toByte()
-                out[i * 4 + 2] = ((px ushr 8)  and 0xFF).toByte()
-                out[i * 4 + 3] = (px and 0xFF).toByte()
-            }
-            listOf(Pixmap(w, h, out))
-        }.getOrElse {
-            log.warn("Icon decode failed", it)
-            emptyList()
-        }
-    }
-
     internal companion object {
         private val log = LoggerFactory.getLogger("libtray.SniTray")
         private val itemCounter = AtomicInteger(0)
+
+        /** One directory per process, shared by its trays. */
+        private val iconFiles = IconFiles(log)
 
         private const val WATCHER_NAME_KDE = "org.kde.StatusNotifierWatcher"
         private const val WATCHER_NAME_FDO = "org.freedesktop.StatusNotifierWatcher"
@@ -1575,17 +1505,6 @@ internal class SniTrayImpl internal constructor(
             "org.freedesktop.DBus.Error.AccessDenied",
         )
         private const val EVENT_GROUP_ARGS = "EventGroup takes a(isvu)"
-
-        /** `DBUS_MAXIMUM_ARRAY_LENGTH` from dbus-protocol.h: 64 MiB of array data. */
-        private const val DBUS_MAXIMUM_ARRAY_LENGTH: Long = 64L * 1024 * 1024
-
-        /**
-         * The most pixel data an icon may have. A `GetAll` reply carries it
-         * inside the array of all properties, so the tooltip and the rest
-         * count against the same limit. They get 64 KiB, and
-         * IconScaling aims below the same size when it subsamples.
-         */
-        private const val MAX_PIXMAP_BYTES: Long = DBUS_MAXIMUM_ARRAY_LENGTH - 64 * 1024
 
         /**
          * Most submenus one menu may nest. A GetLayout reply nests a variant,
@@ -1679,7 +1598,7 @@ internal class SniTrayImpl internal constructor(
         private val PROPERTIES: Map<String, Map<String, String>> = mapOf(
             ITEM_IFACE to linkedMapOf(
                 "Category" to "s", "Id" to "s", "Title" to "s", "Status" to "s", "WindowId" to "i",
-                "IconName" to "s", "IconPixmap" to "a(iiay)",
+                "IconName" to "s", "IconThemePath" to "s", "IconPixmap" to "a(iiay)",
                 "OverlayIconName" to "s", "OverlayIconPixmap" to "a(iiay)",
                 "AttentionIconName" to "s", "AttentionIconPixmap" to "a(iiay)", "AttentionMovieName" to "s",
                 "ToolTip" to "(sa(iiay)ss)", "Menu" to "o", "ItemIsMenu" to "b",

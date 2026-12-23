@@ -1,12 +1,13 @@
 package dev.hivens.libtray.linux
 
 import dev.hivens.libtray.functionDescriptor
+import dev.hivens.solibfinder.SoLibFinder
+import dev.hivens.solibfinder.SystemLibrary
 import java.lang.foreign.Arena
 import java.lang.foreign.FunctionDescriptor
 import java.lang.foreign.Linker
 import java.lang.foreign.MemoryLayout
 import java.lang.foreign.MemorySegment
-import java.lang.foreign.SymbolLookup
 import java.lang.foreign.ValueLayout
 import java.lang.invoke.MethodHandle
 
@@ -74,9 +75,6 @@ internal class DBusBindings internal constructor(
         /** Reply codes from dbus_bus_request_name. */
         const val DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER: Int = 1
         const val DBUS_REQUEST_NAME_REPLY_EXISTS:        Int = 3
-
-        /** Library names — JDK's libraryLookup tries these in order. */
-        private val LIB_CANDIDATES = listOf("dbus-1", "dbus-1.so.3", "libdbus-1.so.3")
 
         /**
          * Symbols this binding loads. Each entry: name → (return layout,
@@ -221,20 +219,6 @@ internal class DBusBindings internal constructor(
                 ValueLayout.JAVA_INT,
                 listOf(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS),
             ),
-            // Bulk append for arrays of a fixed-size type -- one call for a
-            // whole `ay` instead of one per byte, which is what the icon
-            // pixmap needs (a 64x64 icon is 16384 elements, a 256x256 one
-            // 262144). Like append_basic, `value` is a pointer TO the buffer
-            // pointer: libdbus dereferences it once before marshalling.
-            Triple("dbus_message_iter_append_fixed_array",
-                ValueLayout.JAVA_INT,                          // dbus_bool_t
-                listOf(
-                    ValueLayout.ADDRESS,     // DBusMessageIter* (the open array)
-                    ValueLayout.JAVA_INT,    // int element_type
-                    ValueLayout.ADDRESS,     // const void* value -- &buffer
-                    ValueLayout.JAVA_INT,    // int n_elements
-                ),
-            ),
             Triple("dbus_message_iter_open_container",
                 ValueLayout.JAVA_INT,
                 listOf(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS),
@@ -287,12 +271,14 @@ internal class DBusBindings internal constructor(
          * [LOAD_SET]. Returns null if the library can't be found OR any
          * required symbol is missing — in either case the SNI backend
          * degrades to "no tray", same as if the user has no D-Bus daemon.
+         *
+         * The dynamic linker finds libdbus by name on most systems. Where it
+         * does not, as on NixOS, [SoLibFinder] looks further, and logs what
+         * to set when nothing is found.
          */
         fun load(): DBusBindings? {
             val arena = Arena.ofShared()
-            val lookup = LIB_CANDIDATES.firstNotNullOfOrNull { name ->
-                runCatching { SymbolLookup.libraryLookup(name, arena) }.getOrNull()
-            } ?: run {
+            val lookup = SoLibFinder.open(SystemLibrary.DBUS, arena) ?: run {
                 arena.close()
                 return null
             }

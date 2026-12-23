@@ -35,7 +35,8 @@ import kotlin.system.exitProcess
  * accessibility grant the runner does not have. Covered:
  *
  *  - create, update, and fire a menu item through AppKit
- *  - an oversized icon reaches the status button scaled to 256 px
+ *  - a large icon reaches the status button as given, and the button scales
+ *    it down to fit
  *  - a second tray's menu item reaches that tray, not the first
  *  - bytes that are no icon replace it with the text placeholder
  *  - a setter on the main thread comes after the ones other threads queued
@@ -64,20 +65,24 @@ fun main() {
 
     check(tray.setTooltip("updated")) { "setTooltip" }
     check(tray.setIcon(solidPng(22))) { "setIcon" }
-    check(tray.setIcon(solidPng(300))) { "setIcon with an icon that needs scaling" }
+    check(tray.setIcon(solidPng(300))) { "setIcon with an icon larger than the status bar" }
     step("updated")
 
-    // NSImage takes any size and setIcon returns true either way, so read the
-    // width of the image the status button now shows. This runs on the main
-    // thread, so applyIcon has already run. A macOS native image is the
-    // exception: GraalVM writes no AWT libraries next to it, so the icon goes
-    // to NSImage unscaled, as the README says.
+    // libtray hands NSImage the bytes as they are, so the image keeps its 300
+    // pixels and the button has to shrink it to the bar. This runs on the main
+    // thread, so the icon is already set.
     val shownWidth = shownIconWidth(bindings, (tray as AppKitTrayImpl).statusButtonHandle)
-    val nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null
-    when {
-        shownWidth == 256L -> step("oversized icon shown at 256 px")
-        nativeImage && shownWidth == 300L -> step("oversized icon shown at 300 px, no AWT in a macOS native image")
-        else -> fail("the status button shows the oversized icon at $shownWidth px, expected 256")
+    if (shownWidth != 300L) fail("the status button shows a $shownWidth px icon, expected the 300 px given")
+    val scaling = bindings.handle("objc_msgSend_long").invokeExact(tray.statusButtonHandle, bindings.sel("imageScaling")) as Long
+    if (scaling != AppKitTrayImpl.NS_IMAGE_SCALE_PROPORTIONALLY_DOWN) fail("the status button scales its image with mode $scaling")
+    // What a status button scales with when nobody sets it, from one libtray
+    // did not make. When that is the same mode, the check above cannot tell
+    // whether libtray set it.
+    val defaultScaling = defaultStatusButtonScaling(bindings)
+    if (defaultScaling == scaling) {
+        step("a large icon shown as given, scaled down by the button, which a status button does by default too")
+    } else {
+        step("a large icon shown as given, scaled down by the button (default mode $defaultScaling)")
     }
     if (tray.setIcon(ByteArray(0))) fail("setIcon with no bytes returned true")
     if (shownIconWidth(bindings, tray.statusButtonHandle) != shownWidth) fail("setIcon with no bytes replaced the icon")
@@ -416,6 +421,21 @@ private fun openTray(menuOnPrimaryClick: Boolean): Tray = Tray.create(
 ) ?: fail("Tray.create returned null")
 
 private fun menu() = TrayMenu(TrayMenuItem.Standard("noop", "Noop"), TrayMenuItem.Standard("exit", "Exit"))
+
+/** The image scaling of the button of a status item made without libtray, which is removed again. */
+private fun defaultStatusButtonScaling(bindings: ObjcBindings): Long {
+    val msgSendId = bindings.handle("objc_msgSend_id")
+    val bar = msgSendId.invokeExact(bindings.cls("NSStatusBar"), bindings.sel("systemStatusBar")) as MemorySegment
+    val item = bindings.handle("objc_msgSend_id_double").invokeExact(
+        bar, bindings.sel("statusItemWithLength:"), ObjcBindings.NS_SQUARE_STATUS_ITEM_LENGTH,
+    ) as MemorySegment
+    try {
+        val button = msgSendId.invokeExact(item, bindings.sel("button")) as MemorySegment
+        return bindings.handle("objc_msgSend_long").invokeExact(button, bindings.sel("imageScaling")) as Long
+    } finally {
+        bindings.handle("objc_msgSend_void_id").invokeExact(bar, bindings.sel("removeStatusItem:"), item) as Unit
+    }
+}
 
 /** `[[[button image] representations] firstObject] pixelsWide`, the width of the icon the button shows. */
 private fun shownIconWidth(bindings: ObjcBindings, button: MemorySegment): Long {

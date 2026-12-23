@@ -1,7 +1,6 @@
 package dev.hivens.libtray.windows
 
 import dev.hivens.libtray.EventDispatcher
-import dev.hivens.libtray.IconScaling
 import dev.hivens.libtray.Tray
 import dev.hivens.libtray.TrayBuilder
 import dev.hivens.libtray.TrayEvent
@@ -31,8 +30,9 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Windows tray backend on top of `Shell_NotifyIcon` + a hidden top-level
- * window. Project Panama bindings only — no JNA, no
- * COM, no GDI+ — and one Panama upcall stub for the WndProc.
+ * window. Project Panama bindings only, no JNA and no GDI+, one Panama
+ * upcall stub for the WndProc, and COM only for WIC, which decodes icons
+ * (see [WicDecoder]).
  *
  * Structural mirror of [dev.hivens.libtray.linux.SniTrayImpl]:
  *
@@ -51,7 +51,7 @@ import java.util.concurrent.atomic.AtomicReference
  *      `TaskbarCreated` to Kotlin-side handlers; everything else gets
  *      `DefWindowProcW`.
  *   6. `Shell_NotifyIcon` NIM_ADD registers the icon (built from the
- *      builder's PNG via [iconPixels] and [createHicon]), or keeps trying while
+ *      builder's bytes via [iconPixels] and [createHicon]), or keeps trying while
  *      there is no shell to take it (see [putIconUp]). NIM_SETVERSION opts into
  *      the v4 mouse-message format, NIM_MODIFY carries later icon / tooltip
  *      changes, and NIM_DELETE removes the entry on [close].
@@ -201,16 +201,11 @@ internal class Win32TrayImpl private constructor(
             log.warn("setIcon got no bytes, keeping the current icon")
             return false
         }
-        // Scaling, decoding and the pixel conversion are plain JVM work and stay
-        // outside the lock. CreateIcon runs under it, so close() cannot free the
-        // arena between creating the HICON and handing it to the shell or
-        // destroying it.
-        // Null when the icon is past the pixel budget, which fit has already logged.
-        val fitted = IconScaling.fit(iconBytes, initial.maxIconSize, log, initial.subsampleOversizedIcons) ?: return false
-        val pixels = iconPixels(fitted) ?: run {
-            log.warn("The new icon could not be converted for CreateIcon, setIcon ignored")
-            return false
-        }
+        // Decoding stays outside the lock, as WIC has bindings of its own that
+        // close() does not free. CreateIcon runs under it, so close() cannot
+        // free the arena between creating the HICON and handing it to the
+        // shell or destroying it. Null is logged by the decoder.
+        val pixels = iconPixels(iconBytes) ?: return false
         return synchronized(shellLock) {
             if (!open.get()) return false
             val newIcon = createHicon(pixels) ?: return false
@@ -372,59 +367,28 @@ internal class Win32TrayImpl private constructor(
         }
     }
 
-    // ── PNG → HICON conversion ───────────────────────────────────────────
+    // ── Icon bytes -> HICON ──────────────────────────────────────────────
     //
-    // Decode via ImageIO (zero-extra-deps; libtray's Linux backend uses the
-    // same path), convert ARGB->BGRA, call CreateIcon. With a 32bpp icon +
-    // a zero AND mask, modern Windows uses the alpha channel for
+    // WIC decodes and scales into 32bpp BGRA, then CreateIcon. With a 32bpp
+    // icon and a zero AND mask, Windows uses the alpha channel for
     // transparency.
     //
     // Row order is top-down: CreateIcon builds DDBs (it calls CreateBitmap
     // internally), and DDB scanlines run top-to-bottom. The bottom-up
     // default only applies to DIBs (CreateDIBitmap with positive height).
-    // Feeding bottom-up rows here paints the glyph upside down (issue #4).
+    // WIC's CopyPixels hands rows over top-down as well, so they go through
+    // as they come. Bottom-up rows here paint the glyph upside down (issue #4).
 
     /** An icon converted to the two bitmaps CreateIcon takes. */
     private class IconPixels(val width: Int, val height: Int, val xorBytes: ByteArray, val andBytes: ByteArray)
 
-    /** Decode [bytes] and convert them for CreateIcon. JVM work only, no native call. */
+    /** Decode [bytes] with WIC into what CreateIcon takes, or null when that fails, which is logged. */
     private fun iconPixels(bytes: ByteArray): IconPixels? {
-        val img = runCatching { IconScaling.decode(bytes, initial.subsampleOversizedIcons, log) }.getOrNull() ?: run {
-            log.warn("ImageIO could not decode PNG ({} bytes)", bytes.size)
-            return null
-        }
-        val w = img.width
-        val h = img.height
-        if (w <= 0 || h <= 0 || w > 256 || h > 256) {
-            log.warn("PNG dimensions out of range: {}x{} (expected 1..256)", w, h)
-            return null
-        }
-        val argb = IntArray(w * h)
-        img.getRGB(0, 0, w, h, argb, 0, w)
-
-        // XOR bits = BGRA, top-down (see row-order note above).
-        val xorBytes = ByteArray(w * h * 4)
-        for (y in 0 until h) {
-            val srcRowStart = y * w
-            val dstRowStart = y * w * 4
-            for (x in 0 until w) {
-                val px = argb[srcRowStart + x]
-                val a = (px ushr 24) and 0xff
-                val r = (px ushr 16) and 0xff
-                val g = (px ushr 8) and 0xff
-                val b = px and 0xff
-                xorBytes[dstRowStart + x * 4    ] = b.toByte()
-                xorBytes[dstRowStart + x * 4 + 1] = g.toByte()
-                xorBytes[dstRowStart + x * 4 + 2] = r.toByte()
-                xorBytes[dstRowStart + x * 4 + 3] = a.toByte()
-            }
-        }
-
+        val decoded = WicDecoder.decode(bytes, log) ?: return null
         // AND mask: 1bpp, scanlines aligned to 4-byte boundary. All zeros
         // tells Windows "use alpha from XOR bits"; correct on Vista+.
-        val maskScanline = ((w + 31) / 32) * 4
-        val andBytes = ByteArray(maskScanline * h)
-        return IconPixels(w, h, xorBytes, andBytes)
+        val maskScanline = ((decoded.width + 31) / 32) * 4
+        return IconPixels(decoded.width, decoded.height, decoded.bgra, ByteArray(maskScanline * decoded.height))
     }
 
     /** CreateIcon from converted pixels. Callers hold [shellLock], since this uses the arena. */
@@ -473,8 +437,7 @@ internal class Win32TrayImpl private constructor(
         log.info("Win32 tray window up: hwnd=0x{}", createdHwnd.address().toString(16))
         allowTaskbarCreated(createdHwnd)
 
-        val initialPixels = IconScaling.fit(initial.iconBytes, initial.maxIconSize, log, initial.subsampleOversizedIcons)
-            ?.let(::iconPixels)
+        val initialPixels = iconPixels(initial.iconBytes)
         // Under the lock and only while open. Once a create() that gave up on a
         // slow startup has called close(), an icon added here would outlive the
         // tray close() just tore down, whichever of the two got the lock first.
